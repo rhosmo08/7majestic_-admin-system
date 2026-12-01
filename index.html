@@ -4536,11 +4536,11 @@ class="nav-label">Collections</span></a>
                   class="fa-solid fa-check"></i>Save Defaults</button></div>
           </div>
         </div>
-        <div data-pm="admin" style="margin-top:6px;">
+        <div data-pm="userAdmin" style="margin-top:6px;">
           <h2 class="perm-section-h">User Management</h2>
           <p class="perm-section-sub">Who can sign in, and exactly what each role can open and do.</p>
         </div>
-        <div class="card-solid" data-pm="admin" style="margin-top:12px;">
+        <div class="card-solid" data-pm="userAdmin" style="margin-top:12px;">
           <div class="card-head">
             <div>
               <h3>User Accounts</h3>
@@ -4566,14 +4566,14 @@ class="nav-label">Collections</span></a>
             </table>
           </div>
         </div>
-        <div class="card-solid" id="rolesCard" data-pm="admin" style="margin-top:16px;">
+        <div class="card-solid" id="rolesCard" data-pm="userAdmin" style="margin-top:16px;">
           <div class="card-head">
             <div>
               <h3>Roles &amp; Permissions</h3>
               <div class="sub">Pick a role below (Technician, Manager, Supervisor…), then choose exactly what accounts with
                 that role can open and do. Every account follows the settings of its own role, so a Manager can be
                 restricted differently from a Technician. Administrator always has full access. Switch a row off to
-                restrict it, or use <b>Allow everything</b> (the Administrator-only items at the bottom always stay locked).</div>
+                restrict it, or use <b>Allow everything</b> (the Sensitive items at the bottom stay off until you switch them on).</div>
             </div>
           </div>
           <div class="perm-rolebar"><label for="permRoleSel">Set access for</label><select class="select" id="permRoleSel" onchange="selectPermRole(this.value)"></select></div>
@@ -5026,7 +5026,7 @@ class="nav-label">Collections</span></a>
       EMPLOYEES.forEach(e => { if (e.role && e.role !== 'Admin' && !BASE_ROLES.includes(e.role) && !custom.includes(e.role)) custom.push(e.role); });
       if (selected && selected !== 'Admin' && !BASE_ROLES.includes(selected) && !custom.includes(selected)) custom.push(selected);
       const opt = (v, label) => `<option value="${esc(v)}" ${selected === v ? 'selected' : ''}>${esc(label || v)}</option>`;
-      return BASE_ROLES.map(r => opt(r)).join('') + opt('Admin', 'Administrator') + custom.map(r => opt(r)).join('') + '<option value="__other">Other (type a new role)…</option>';
+      return BASE_ROLES.map(r => opt(r)).join('') + (CURRENT_ROLE === 'Administrator' ? opt('Admin', 'Administrator') : '') + custom.map(r => opt(r)).join('') + '<option value="__other">Other (type a new role)…</option>';
     }
     function roleFieldHTML(selId, otherId, selected, label) {
       return `<div class="form-group"><label>${label}</label><select class="select" id="${selId}" onchange="document.getElementById('${otherId}').style.display = this.value === '__other' ? 'block' : 'none'; if (this.value === '__other') document.getElementById('${otherId}').focus();">${roleOptionsHTML(selected)}</select><input class="input" id="${otherId}" maxlength="40" placeholder="Type the role, e.g. Driver" style="display:none;margin-top:6px;" aria-label="New role name"></div>`;
@@ -5441,20 +5441,28 @@ class="nav-label">Collections</span></a>
     ];
     TEAMS = TEAMS.map(normalizeTeam);
     function teamById(id) { return TEAMS.find(t => t.id === id); }
-        function teamNamesOf(t) {
-      const names = ((t && t.techIds) || []).map(id => empById(id)).filter(Boolean).map(e => e.name);
+    // PARTNERS ARE PER DAY. t.techIds is only the DEFAULT roster; t.days["YYYY-MM-DD"] holds the partners for ONE date.
+    // Changing partners on a date writes only that date, so other days (and the jobs on them) are never touched.
+    function teamRoster(t, iso) {
+      if (!t) return [];
+      if (iso && t.days && Array.isArray(t.days[iso])) return t.days[iso];
+      return t.techIds || [];
+    }
+    function teamNamesOf(t, iso) {
+      const names = teamRoster(t, iso).map(id => empById(id)).filter(Boolean).map(e => e.name);
       return names.length ? names.join(', ') : 'No technicians assigned';
     }
     // A team has no name of its own any more: it is simply the technicians assigned to it (e.g. "Justin Bieber, Gerald Anderson").
     function normalizeTeam(t) {
       if (!Array.isArray(t.techIds)) t.techIds = [t.techId, t.helperId].filter(Boolean);
       delete t.techId; delete t.helperId;
+      if (!t.days || typeof t.days !== 'object' || Array.isArray(t.days)) t.days = {};
       const d = Object.getOwnPropertyDescriptor(t, 'name');
       if (!d || !d.get) Object.defineProperty(t, 'name', { configurable: true, enumerable: true, get() { return teamNamesOf(this); }, set(v) { /* the name always follows the technicians */ } });
       return t;
     }
-    function teamChipsHTML(t) {
-      const ms = ((t && t.techIds) || []).map(id => empById(id)).filter(Boolean);
+    function teamChipsHTML(t, iso) {
+      const ms = teamRoster(t, iso).map(id => empById(id)).filter(Boolean);
       return ms.length ? `<span class="tm-chips">${ms.map(m => `<span class="tm-chip">${esc(m.name)}</span>`).join('')}</span>` : `<span class="ag-warn"><i class="fa-solid fa-triangle-exclamation"></i> No technicians assigned</span>`;
     }
     function nextTeamNumber() {
@@ -5801,9 +5809,11 @@ class="nav-label">Collections</span></a>
       const created = new Date(row.created_at || b.submittedAt || Date.now());
       const createdAt = isNaN(created) ? new Date().toISOString() : created.toISOString();
 
-      // find the customer by phone number (so repeat customers keep one record), otherwise create one
+      // find the customer by phone number AND name (so a repeat customer keeps one record, but a different company/name
+      // booked on the same phone number gets its own record and shows the name that was typed), otherwise create one
       const key = _ibPhoneKey(phone);
-      let cust = key ? customers.find(c => c && _ibPhoneKey(c.phone) === key) : null;
+      const nameKey = v => String(v == null ? '' : v).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+      let cust = key ? customers.find(c => c && _ibPhoneKey(c.phone) === key && nameKey(c.name) === nameKey(name)) : null;
       let isNew = false;
       if (cust) {
         const blank = v => !v || v === '—';
@@ -6067,7 +6077,7 @@ class="nav-label">Collections</span></a>
       { key: 'calendar', label: 'Calendar', desc: 'The calendar. Technicians see only the jobs assigned to them; other roles see every job', def: 1 },
       { key: 'schedule', label: 'Schedule', desc: 'Jobs day by day. Technicians see only their own team and jobs; other roles see every team', def: 1 },
       { key: 'announcements', label: 'Announcements', desc: 'Read announcements sent to staff', def: 1 },
-      { key: 'settings', label: 'Settings', desc: 'Company information and payroll defaults (user accounts and permissions are never shown)', def: 0 },
+      { key: 'settings', label: 'Settings', desc: 'Company information and payroll defaults (user accounts and permissions only show if switched on under Sensitive)', def: 0 },
     ];
     const PERM_ACTIONS = [
       { group: 'Jobs & teams', key: 'jobUpdate', label: 'Update jobs', desc: 'Mark Arrived, Start, Complete or Cancel a job and add notes (Technicians: their own jobs only)', def: 1 },
@@ -6082,11 +6092,12 @@ class="nav-label">Collections</span></a>
       { group: 'Messages, data & settings', key: 'settingsManage', label: 'Edit company information & payroll defaults', desc: 'Change and save the company details and default pay rates', def: 0 },
       { group: 'Messages, data & settings', key: 'export', label: 'Export lists to CSV', desc: 'The Export buttons. An export includes every column of that list, so only allow it for people you trust', def: 0 },
     ];
-    const PERM_LOCKED = [
-      { label: 'Payroll administration', desc: 'Edit time logs, release or delete pay weeks and payslips, adjust loan balances' },
-      { label: 'User accounts & permissions', desc: 'Create accounts, reset passwords, suspend access, and change this table' },
+    /* Off for everyone except Administrators until an Administrator switches them on for a role. */
+    const PERM_SENSITIVE = [
+      { key: 'payrollAdmin', sensitive: 1, label: 'Payroll administration', desc: 'Edit time logs, release or delete pay weeks and payslips, adjust loan balances', warn: 'They will be able to see the pay of every employee, edit time logs, release or delete pay weeks and payslips, and adjust loan balances.', def: 0 },
+      { key: 'userAdmin', sensitive: 1, label: 'User accounts & permissions', desc: 'Create accounts, reset passwords, suspend access, and change this table', warn: 'They will be able to create accounts, reset passwords, suspend access and change this permissions table. They still cannot see or change Administrator accounts, or switch these two rows.', def: 0 },
     ];
-    const PERM_ALL = PERM_PAGES.concat(PERM_ACTIONS);
+    const PERM_ALL = PERM_PAGES.concat(PERM_ACTIONS, PERM_SENSITIVE);
     const PERM_DEFAULTS = (() => { const d = {}; PERM_ALL.forEach(p => { d[p.key] = p.def ? 1 : 0; }); return d; })();
     /* Access is set PER ROLE (Technician, Assistant Technician, Supervisor, Manager, or any custom role you
        typed in). Every account follows the settings of its own role. Administrators always have everything. */
@@ -6117,6 +6128,8 @@ class="nav-label">Collections</span></a>
     // Administrators can always do everything; Technicians only what the matrix allows.
     // The special key 'admin' is never granted to a Technician.
     function can(key) { return CURRENT_ROLE === 'Administrator' || techCan(key); }
+    // Payroll administration / user accounts need their page open too, even if the plain page switch is off.
+    function pageAllowed(key, fn) { return fn(key) || (key === 'payroll' && fn('payrollAdmin')) || (key === 'settings' && fn('userAdmin')); }
     async function savePermissionsToStorage() { await storageSet('settings:permissions', JSON.stringify({ v: 3, roles: PERMS.roles }), true); }
     async function loadPermissionsFromStorage() {
       const got = await storageGet('settings:permissions', true);
@@ -6153,7 +6166,7 @@ class="nav-label">Collections</span></a>
     // 'noaccess' is a hidden helper page shown only when nothing at all is allowed.
     const ROLE_HIDDEN_PAGES = { Administrator: ['noaccess'], Technician: ['noaccess'] };
     function recomputeRoleHiddenPages() {
-      ROLE_HIDDEN_PAGES.Technician = ['noaccess'].concat(PERM_PAGES.filter(p => !techCan(p.key)).map(p => p.key));
+      ROLE_HIDDEN_PAGES.Technician = ['noaccess'].concat(PERM_PAGES.filter(p => !pageAllowed(p.key, techCan)).map(p => p.key));
       ROLE_HIDDEN_PAGES.Administrator = ['noaccess'];
     }
     function firstAllowedPage() {
@@ -6165,9 +6178,9 @@ class="nav-label">Collections</span></a>
     function applyPermissionUI() {
       let st = document.getElementById('pmStyle');
       if (!st) { st = document.createElement('style'); st.id = 'pmStyle'; document.head.appendChild(st); }
-      const sel = PERM_ACTIONS.filter(a => !can(a.key)).map(a => `[data-pm~="${a.key}"]`)
+      const sel = PERM_ACTIONS.concat(PERM_SENSITIVE).filter(a => !can(a.key)).map(a => `[data-pm~="${a.key}"]`)
         .concat(CURRENT_ROLE === 'Administrator' ? [] : ['[data-pm~="admin"]'])
-        .concat(PERM_PAGES.filter(p => !can(p.key)).map(p => `[data-pv="${p.key}"]`));
+        .concat(PERM_PAGES.filter(p => !pageAllowed(p.key, can)).map(p => `[data-pv="${p.key}"]`));
       st.textContent = sel.length ? sel.join(',') + '{display:none!important}' : '';
       document.body.classList.toggle('not-admin', CURRENT_ROLE !== 'Administrator');
     }
@@ -6181,9 +6194,10 @@ class="nav-label">Collections</span></a>
     function togglePerm(key) {
       const item = PERM_ALL.find(p => p.key === key); if (!item) return;
       const role = PERM_EDIT_ROLE, m = permsForRole(role);
-      m[key] = m[key] ? 0 : 1;
-      permAfterChange(key);
-      showToast('success', `${role} access to "${item.label}" ${m[key] ? 'granted' : 'restricted'}`);
+      if (item.sensitive && CURRENT_ROLE !== 'Administrator') { showToast('error', 'Only an administrator can change this one'); return; }
+      const flip = () => { const mm = permsForRole(role); mm[key] = mm[key] ? 0 : 1; permAfterChange(key); showToast('success', `${role} access to "${item.label}" ${mm[key] ? 'granted' : 'restricted'}`); };
+      if (item.sensitive && !m[key]) confirmAction(`Let ${role} accounts use "${item.label}"? ${item.warn} You can switch it off again at any time.`, flip, 'Allow');
+      else flip();
     }
     function selectPermRole(role) {
       PERM_EDIT_ROLE = role;
@@ -6191,7 +6205,7 @@ class="nav-label">Collections</span></a>
     }
     // From the account form: jump straight to the matrix for that role.
     function openRolePermissions(role) {
-      if (CURRENT_ROLE !== 'Administrator') return;
+      if (!can('userAdmin')) return;
       closeModal();
       PERM_EDIT_ROLE = role;
       goToPage('settings');
@@ -6203,13 +6217,13 @@ class="nav-label">Collections</span></a>
       const role = PERM_EDIT_ROLE;
       const apply = () => {
         const m = permsForRole(role), prev = Object.assign({}, m);
-        PERM_ALL.forEach(p => { m[p.key] = mode === 'all' ? 1 : mode === 'none' ? 0 : (p.def ? 1 : 0); });
+        PERM_ALL.forEach(p => { if (mode === 'all' && p.sensitive) return; m[p.key] = mode === 'all' ? 1 : mode === 'none' ? 0 : (p.def ? 1 : 0); });
         permAfterChange();
-        const msg = mode === 'all' ? `${role} accounts can now open and do everything except the Administrator-only items`
+        const msg = mode === 'all' ? `${role} accounts can now open and do everything except the Sensitive items`
           : mode === 'none' ? `${role} access restricted everywhere` : `${role} access reset to the recommended settings`;
         showToast('success', msg, { label: 'Undo', onClick: () => { Object.assign(permsForRole(role), prev); permAfterChange(); } });
       };
-      if (mode === 'all') confirmAction(`Give ${role} accounts access to every page and action? That includes adding, editing and deleting employees, customers and jobs, seeing pay rates and phone numbers, and exporting lists. Payroll administration and user accounts stay Administrator-only. You can switch any row off again, or press Undo.`, apply, 'Allow everything');
+      if (mode === 'all') confirmAction(`Give ${role} accounts access to every page and action? That includes adding, editing and deleting employees, customers and jobs, seeing pay rates and phone numbers, and exporting lists. Payroll administration and user accounts are not included; they have their own switches under Sensitive. You can switch any row off again, or press Undo.`, apply, 'Allow everything');
       else if (mode === 'none') confirmAction(`Restrict ${role} accounts from every page and action? They will not be able to open anything, including their own payslip, until you allow something again. You can press Undo afterwards.`, apply, 'Restrict everything');
       else apply();
     }
@@ -6235,8 +6249,7 @@ class="nav-label">Collections</span></a>
         if (a.group !== g) { g = a.group; html += `<div class="perm-group">${esc(g)} <small>What can ${esc(role)} accounts do?</small></div>`; }
         html += permRowHTML(a);
       });
-      html += `<div class="perm-group">Administrator only <small>Never available to anyone but an Administrator</small></div>` + PERM_LOCKED.map(l =>
-        `<div class="perm-row"><div class="perm-info"><div class="perm-name">${esc(l.label)}</div><div class="perm-desc">${esc(l.desc)}</div></div><span class="perm-admin"><i class="fa-solid fa-check"></i>Full access</span><span class="perm-lock"><i class="fa-solid fa-lock"></i>Admin only</span></div>`).join('');
+      html += `<div class="perm-group">Sensitive <small>Administrator only until you switch it on for ${esc(role)} accounts</small></div>` + PERM_SENSITIVE.map(permRowHTML).join('');
       body.innerHTML = html;
       const on = PERM_ALL.filter(p => roleCan(role, p.key)).length, n = countFor(role);
       $('#permSummary').textContent = `${on} of ${PERM_ALL.length} allowed for ${role} · applies to ${n} account${n === 1 ? '' : 's'}`;
@@ -6309,7 +6322,7 @@ class="nav-label">Collections</span></a>
     <div class="detail-row" data-pm="rates"><span class="k">Loan follow-up</span><span class="v">${ps.rec.followUp.cleared ? badge('Cleared') : badge('Pending')}</span></div>` : ''}
     <div style="display:flex;gap:8px;margin-top:18px;">
       <button class="btn btn-ghost btn-sm" data-pm="empManage" style="flex:1;justify-content:center;" onclick="openEmployeeModal('${e.id}')"><i class="fa-solid fa-pen"></i>Edit</button>
-      <button class="btn btn-ghost btn-sm" data-pm="admin" style="flex:1;justify-content:center;" onclick="closeDrawer();goToPage('payroll');setTimeout(()=>openPayslip('${e.id}'),150);"><i class="fa-solid fa-file-invoice-dollar"></i>Payslip</button>
+      <button class="btn btn-ghost btn-sm" data-pm="payrollAdmin" style="flex:1;justify-content:center;" onclick="closeDrawer();goToPage('payroll');setTimeout(()=>openPayslip('${e.id}'),150);"><i class="fa-solid fa-file-invoice-dollar"></i>Payslip</button>
       <button class="btn btn-danger btn-sm" data-pm="empManage" style="flex:1;justify-content:center;" onclick="deleteEmployee('${e.id}')"><i class="fa-solid fa-trash"></i>Delete</button>
     </div>
   `);
@@ -6432,7 +6445,7 @@ class="nav-label">Collections</span></a>
     }
     function renderAccounts() {
       const body = $('#acctTableBody'); if (!body) return;
-      const rows = EMPLOYEES.slice().sort((a, b) => a.name.localeCompare(b.name));
+      const rows = EMPLOYEES.filter(e => CURRENT_ROLE === 'Administrator' || e.role !== 'Admin').sort((a, b) => a.name.localeCompare(b.name));
       body.innerHTML = rows.length ? rows.map(e => `
     <tr>
       <td><div style="display:flex;align-items:center;gap:10px;"><div class="avatar">${initials(e.name)}</div><div><div class="cell-primary">${esc(e.name)}</div><div class="cell-muted mono" style="font-size:11px;">${e.id}</div></div></div></td>
@@ -6710,7 +6723,7 @@ class="nav-label">Collections</span></a>
     <p style="font-size:13px;color:var(--text-2);line-height:1.6;margin-bottom:14px;">Confirm the date and the order of the day (1st, 2nd, 3rd…) for this job${cust ? ' for ' + esc(cust.name) : ''}. The customer's date and time above are just their request — you decide the actual schedule. <strong>None of this is required</strong> — accept now and fill in the rest whenever it's ready (e.g. once a technician becomes available).</p>
     ${bookingDetailsHTML}
     <div class="form-grid">
-      <div class="form-group"><label>Scheduled Date <span style="font-weight:400;color:var(--text-3);">(optional)</span></label><input class="input" type="date" id="fAcceptDate" value="${e.date || ''}" oninput="updateAcceptConflictWarning();updateAcceptSummary();"></div>
+      <div class="form-group"><label>Scheduled Date <span style="font-weight:400;color:var(--text-3);">(optional)</span></label><input class="input" type="date" id="fAcceptDate" value="${e.date || ''}" oninput="refreshTeamOptions('fAcceptTeam','fAcceptDate');updateAcceptConflictWarning();updateAcceptSummary();"></div>
       <div class="form-group"><label>Schedule order <span style="font-weight:400;color:var(--text-3);">(optional)</span></label>${slotSelectHTML('fAcceptTime', e.time || '', 'onchange="updateAcceptConflictWarning();updateAcceptSummary();"')}<p class="form-hint" style="margin-top:4px;">${slotHintFor(e.preferredTime)}</p></div>
       <div class="form-group full" id="fAcceptAvail" style="margin-bottom:0;"></div>
       <div class="form-group full" style="margin-bottom:0;">
@@ -6718,7 +6731,7 @@ class="nav-label">Collections</span></a>
         <p class="form-hint" style="margin-top:6px;">Leave this unchecked — or check it but pick nobody — to accept without assigning anyone yet. It'll show up clearly as "Needs Scheduling" on Team Schedule and the Calendar until you assign a team.</p>
       </div>
       <div class="form-group full" id="fAcceptAssignFields">
-        <div class="form-group full"><label>Team</label><select class="select" id="fAcceptTeam" onchange="applyTeamToForm('fAcceptTeam','fAcceptTechs',updateAcceptConflictWarning);updateAcceptSummary();">${teamSelectOptions('')}</select><p class="form-hint" style="margin-top:6px;">Picking a team fills in its technicians below — no need to know exactly who in advance.</p></div>
+        <div class="form-group full"><label>Team</label><select class="select" id="fAcceptTeam" onchange="applyTeamToForm('fAcceptTeam','fAcceptTechs',updateAcceptConflictWarning);updateAcceptSummary();">${teamSelectOptions('', (typeof e !== 'undefined' && e && e.date) || '')}</select><p class="form-hint" style="margin-top:6px;">Picking a team fills in its technicians below — no need to know exactly who in advance.</p></div>
         <div class="form-group full"><label>Assigned Technicians</label>${techMultiSelect('fAcceptTechs', [], 'acceptAssignChanged')}<p class="form-hint" style="margin-top:6px;">Click as many technicians as are needed for this job.</p></div>
       </div>
     </div>
@@ -7310,7 +7323,7 @@ class="nav-label">Collections</span></a>
     function newWeekRecord(e, prev) {
       const loan = Math.min(e.loanWeekly || 0, e.caBalance || 0);
       if (loan > 0) { e.caBalance = Math.max(0, payRound((e.caBalance || 0) - loan)); if (e.caBalance <= 0) e.loanWeekly = 0; }
-      return { logs: weekFor([null, null, null, null, null, null, null]), totalHrs: 0, otHrs: 0, cashAdvance: 0, loanPay: loan, loanApplied: loan, savings: prev ? payRound(prev.savings) : 0, others: 0, othersNote: '', followUp: { note: '', cleared: true } };
+      return { logs: weekFor([null, null, null, null, null, null, null]), totalHrs: 0, otHrs: 0, cashAdvance: 0, loanPay: loan, loanApplied: loan, loanBalanceAfter: payRound(e.caBalance || 0), savings: prev ? payRound(prev.savings) : 0, others: 0, othersNote: '', followUp: { note: '', cleared: true } };
     }
     function createPayWeek(start, end, label) {
       if (!start || PAY_PERIODS.find(p => p.id === start)) return null;
@@ -7322,9 +7335,39 @@ class="nav-label">Collections</span></a>
       savePayPeriods(); savePayrollData();
       return { period, loanCount };
     }
+    // A loan handed out (or a weekly deduction set) AFTER a pay week was started used to wait for the NEXT week, so the
+    // payslip said "auto-deducted" while the Total never went down. These put this week's installment on the payslip that
+    // is still open (a draft) exactly once, take it off the balance, and keep "balance left" on the payslip itself.
+    function openPayWeekFor(empId) {
+      const today = toISODate(new Date());
+      const drafts = PAY_PERIODS.filter(p => p.status === 'draft' && (PAYROLL_DATA[p.id] || {})[empId]).sort((a, b) => String(a.start).localeCompare(String(b.start)));
+      return drafts.find(p => p.start <= today && today <= p.end) || drafts.filter(p => p.start <= today).pop() || drafts[0] || null;
+    }
+    function syncLoanToOpenWeek(e, refreshOnly) {   // returns the amount newly deducted (0 if nothing was added)
+      const p = e && openPayWeekFor(e.id); if (!p) return 0;
+      const rec = PAYROLL_DATA[p.id][e.id]; let applied = 0;
+      // skip when this week already has a deduction, or the admin deliberately set it to 0 (rec.loanSkip)
+      if (!refreshOnly && !rec.loanApplied && !rec.loanPay && !rec.loanSkip && (e.loanWeekly || 0) > 0 && (e.caBalance || 0) > 0) {
+        applied = payRound(Math.min(e.loanWeekly, e.caBalance));
+        e.caBalance = Math.max(0, payRound(e.caBalance - applied)); if (e.caBalance <= 0) e.loanWeekly = 0;
+        rec.loanPay = applied; rec.loanApplied = applied;
+      }
+      rec.loanBalanceAfter = payRound(e.caBalance || 0);
+      return applied;
+    }
+    function syncAllLoansToOpenWeeks() {   // repairs weeks that were started before the loan was set up
+      if (!can('payrollAdmin')) return 0;
+      const hit = EMPLOYEES.filter(e => syncLoanToOpenWeek(e) > 0);
+      if (hit.length) {
+        saveRoster(); savePayrollData();
+        recordActivity('PAYROLL_DRAFT', 'payroll', 'loan-sync', `Loan deduction added to this week's payslip: ${hit.map(e => e.name).join(', ')}.`);
+        showToast('success', `Loan deduction added to this week's payslip: ${hit.map(e => e.name).join(', ')}`);
+      }
+      return hit.length;
+    }
     // Keeps payroll on the real calendar: the week that contains today always exists.
     function ensureCurrentPayWeek(select) {
-      if (CURRENT_ROLE !== 'Administrator' || typeof SESSION === 'undefined' || !SESSION) return false;
+      if (!can('payrollAdmin') || typeof SESSION === 'undefined' || !SESSION) return false;
       const today = toISODate(new Date()); let cur = PAY_PERIODS.find(p => p.start <= today && today <= p.end), created = false;
       if (!cur) { const start = payWeekStartFor(today), res = createPayWeek(start, payWeekEndFor(start)); if (res) { cur = res.period; created = true; recordActivity('PAYROLL_DRAFT', 'payroll', cur.id, `Pay week ${cur.label} was started automatically.`); } }
       if (select && cur) CURRENT_PERIOD_ID = cur.id;
@@ -7333,9 +7376,10 @@ class="nav-label">Collections</span></a>
     async function adminPostLoginTasks() {
       if (CURRENT_ROLE !== 'Administrator') return;
       try { ensureCurrentPayWeek(true); } catch (x) { console.warn('[7 Majestic] current pay week', x); }
+      try { if (syncAllLoansToOpenWeeks()) renderPayroll(); } catch (x) { console.warn('[7 Majestic] loan sync', x); }
       // the old fixed "Team 1…4" shells: a team with nobody on it and no jobs is just clutter, so it goes away
       try { purgeStaleNotifications(); } catch (x) { }
-      const emptyTeams = TEAMS.filter(t => !(t.techIds || []).length && !EVENTS.some(e => e.teamId === t.id));
+      const emptyTeams = TEAMS.filter(t => !(t.techIds || []).length && !Object.keys(t.days || {}).length && !EVENTS.some(e => e.teamId === t.id));
       if (emptyTeams.length) { emptyTeams.forEach(t => TEAMS.splice(TEAMS.indexOf(t), 1)); saveTeams(); try { renderTechSchedule(); } catch (x) { } }
       const orphans = EVENTS.filter(e => e.customerId && !custById(e.customerId) && e.type !== 'Completed');
       if (orphans.length) {
@@ -7389,7 +7433,7 @@ class="nav-label">Collections</span></a>
     /* ---------- Cash Advance: recorded on a date, deducted automatically in the pay week that includes that date ---------- */
     function loanRestoreAmount(rec) { return rec.loanApplied !== undefined ? (rec.loanApplied || 0) : (rec.cashAdvance || 0); }
     function openCashAdvanceModal(preId) {
-      if (CURRENT_ROLE !== 'Administrator') return;
+      if (!can('payrollAdmin')) return;
       const opts = EMPLOYEES.slice().sort((a, b) => a.name.localeCompare(b.name)).map(e => `<option value="${esc(e.id)}"${e.id === preId ? ' selected' : ''}>${esc(e.name)}</option>`).join('');
       openModal('Record Cash Advance', `
     <div class="form-grid">
@@ -7443,8 +7487,8 @@ class="nav-label">Collections</span></a>
       return { net, hrs, followUps };
     }
     function renderPayroll() {
-      if (CURRENT_ROLE === 'Administrator') { try { ensureCurrentPayWeek(false); } catch (x) { console.warn('[7 Majestic] current pay week', x); } }
-      const viewPid = CURRENT_ROLE === 'Administrator' ? CURRENT_PERIOD_ID : (latestReleasedId() || CURRENT_PERIOD_ID);
+      if (can('payrollAdmin')) { try { ensureCurrentPayWeek(false); } catch (x) { console.warn('[7 Majestic] current pay week', x); } }
+      const viewPid = can('payrollAdmin') ? CURRENT_PERIOD_ID : (latestReleasedId() || CURRENT_PERIOD_ID);
       populatePeriodSelect();
       const p = PAY_PERIODS.find(x => x.id === viewPid);
       $('#payrollPeriodLabel').textContent = p ? `${p.label} — ${p.status === 'draft' ? 'Draft, not yet released' : 'Released ' + fmtDate(uxLocalDay(p.releasedAt))}` : '';
@@ -7455,7 +7499,7 @@ class="nav-label">Collections</span></a>
     <div class="card stat-card"><div class="stat-icon" style="background:var(--warning-bg);color:var(--warning);"><i class="fa-solid fa-hand-holding-dollar"></i></div><div class="stat-value">${stats.followUps}</div><div class="stat-label">Loan Follow-ups</div></div>
     <div class="card stat-card"><div class="stat-icon" style="background:rgba(46,159,214,.18);color:var(--navy-light);"><i class="fa-solid fa-users"></i></div><div class="stat-value">${EMPLOYEES.length}</div><div class="stat-label">Employees on Payroll</div></div>`;
 
-      const isAdmin = CURRENT_ROLE === 'Administrator';
+      const isAdmin = can('payrollAdmin');
       $('#payrollAdminActions').style.display = isAdmin ? 'flex' : 'none';
       $('#payrollAdminTableWrap').style.display = isAdmin ? 'block' : 'none';
       $('#payrollTechWrap').style.display = isAdmin ? 'none' : 'block';
@@ -7569,7 +7613,7 @@ class="nav-label">Collections</span></a>
       <div class="form-group full"><label>Amount (₱)</label><input class="input" type="number" min="0" step="0.01" id="fCaAmount" placeholder="0.00"></div>
       <div class="form-group full"><label>Weekly Deduction (₱ per pay week)</label><input class="input" type="number" min="0" step="0.01" id="fCaWeekly" value="${e.loanWeekly || ''}" placeholder="e.g. 500"></div>
     </div>
-    <p class="form-hint" style="margin-top:8px;">Use "New Loan" to hand out a loan — it adds the Amount to the balance and saves the Weekly Deduction. From then on, every new pay week automatically deducts that amount (or whatever's left, if less) until the balance hits zero. Use "Record Repayment" for a manual/extra payment. The balance stays visible here and on their payslip either way.</p>
+    <p class="form-hint" style="margin-top:8px;">Use "New Loan" to hand out a loan — it adds the Amount to the balance and saves the Weekly Deduction. The weekly amount is deducted right away from this week's payslip (if it isn't yet), and again in every new pay week (or whatever's left, if less) until the balance hits zero. Use "Record Repayment" for a manual/extra payment. The balance stays visible here and on their payslip either way.</p>
     <div style="margin-top:18px;padding-top:16px;border-top:1px dashed var(--border);">
       <label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:var(--text-2);"><i class="fa-solid fa-eraser"></i>Typed the wrong amount? Fix it here</label>
       <div class="form-grid" style="margin-top:8px;">
@@ -7601,6 +7645,7 @@ class="nav-label">Collections</span></a>
       const e = empById(id); if (!e) return;
       e.caBalance = Math.round(amt * 100) / 100;
       e.loanWeekly = e.caBalance > 0 ? weekly : 0;
+      syncLoanToOpenWeek(e, true); savePayrollData();
       saveRoster();
       closeModal();
       renderPayroll();
@@ -7615,15 +7660,16 @@ class="nav-label">Collections</span></a>
       if (amt <= 0 && weekly === (e.loanWeekly || 0)) { showToast('info', 'Enter an amount greater than 0'); return; }
       if (amt > 0) e.caBalance = Math.max(0, Math.round(((e.caBalance || 0) + sign * amt) * 100) / 100);
       e.loanWeekly = e.caBalance > 0 ? weekly : 0;
-      saveRoster();
+      const wkLoan = syncLoanToOpenWeek(e), wkNote = wkLoan > 0 ? ` — this week's ${peso(wkLoan)} deduction is now on the payslip` : '';
+      savePayrollData(); saveRoster();
       closeModal();
       renderPayroll();
       if (amt > 0) {
         recordActivity('CASH_ADVANCE', 'employee', id, `${currentActor().label} ${sign > 0 ? 'issued a new' : 'recorded a'} ${peso(amt)} loan ${sign > 0 ? 'for' : 'payment from'} ${e.name}${sign > 0 && weekly > 0 ? ` (deducting ${peso(weekly)}/week)` : ''} — balance now ${peso(e.caBalance)}.`);
-        showToast('success', `${e.name}'s loan balance ${sign > 0 ? 'increased' : 'reduced'} by ${peso(amt)} — now ${peso(e.caBalance)}`);
+        showToast('success', `${e.name}'s loan balance ${sign > 0 ? 'increased' : 'reduced'} by ${peso(amt)} — now ${peso(e.caBalance)}${wkNote}`);
       } else {
         recordActivity('CASH_ADVANCE', 'employee', id, `${currentActor().label} updated ${e.name}'s weekly loan deduction to ${peso(weekly)}.`);
-        showToast('success', `${e.name}'s weekly deduction set to ${peso(weekly)}`);
+        showToast('success', `${e.name}'s weekly deduction set to ${peso(weekly)}${wkNote}`);
       }
       syncDependentViews();
     }
@@ -7633,12 +7679,13 @@ class="nav-label">Collections</span></a>
       const ps = payslipFor(periodId, empId);
       if (!ps) return '<div class="empty-state"><i class="fa-solid fa-file"></i><p>No data for this week.</p></div>';
       const { emp: e, period: p, rec, gross, net, rateHr, otRateHr } = ps;
-      const canEditRestday = CURRENT_ROLE === 'Administrator' && !forPrint;
+      const canEditRestday = can('payrollAdmin') && !forPrint;
       const dayRows = rec.logs.map((d, i) => `
     <tr><td style="text-align:left;">${d.day}</td><td>${d.restday ? '—' : (d.timeIn || '—')}</td><td>${d.restday ? '—' : (d.timeOut || '—')}</td><td>${d.restday ? 'Restday' : fmtHrs(dayWorkedHrs(d.timeIn, d.timeOut, false))}</td>
     ${canEditRestday ? `<td class="no-print"><button class="btn btn-ghost btn-sm" style="padding:3px 9px;font-size:11px;white-space:nowrap;" onclick="quickToggleRestday('${empId}',${i},'${periodId}')" title="${d.restday ? 'Unmark' : 'Mark'} ${d.day} as restday">${d.restday ? '<i class="fa-solid fa-rotate-left"></i> Undo Restday' : '<i class="fa-solid fa-bed"></i> Set Restday'}</button></td>` : ''}</tr>`).join('');
       const m2 = n => Number(n || 0).toFixed(2);
       const oth = Number(rec.others) || 0;
+      const loanPaid = Number(rec.loanPay) || 0, loanLeft = rec.loanBalanceAfter != null ? payRound(rec.loanBalanceAfter) : payRound(e.caBalance || 0);
       return `
   <div class="payslip-sheet">
     <div class="ps-box ps-head">
@@ -7669,7 +7716,10 @@ class="nav-label">Collections</span></a>
       <div class="ps-row"><span>Others${rec.othersNote ? ` <span class="ps-note">(${esc(rec.othersNote)})</span>` : ''}</span><span class="v tabular ${oth > 0 ? 'ps-pos' : oth < 0 ? 'ps-neg' : ''}">${oth > 0 ? '+' : oth < 0 ? '−' : ''}${m2(Math.abs(oth))}</span></div>
     </div>
     <div class="ps-box ps-total"><span>Total</span><span>${peso(net)}</span></div>
-    ${e.caBalance > 0 ? `<div class="ps-box ps-loanbal"><div class="ps-row"><span>Loan Balance <span style="font-weight:400;font-size:11px;">(outstanding${e.loanWeekly > 0 ? `, ${e.loanWeekly.toFixed(2)}/week auto-deducted` : ', not deducted above'})</span></span><span class="v tabular" style="color:#c0392b;font-weight:700;">${e.caBalance.toFixed(2)}</span></div></div>` : ''}
+    ${(loanPaid > 0 || loanLeft > 0) ? `<div class="ps-box ps-loanbal">
+      ${loanPaid > 0 ? `<div class="ps-row"><span>Loan deducted this week</span><span class="v tabular" style="color:#c0392b;font-weight:700;">${m2(loanPaid)}</span></div>` : ''}
+      <div class="ps-row"><span>Loan balance${loanPaid > 0 ? ' remaining' : ' <span style="font-weight:400;font-size:11px;">(outstanding, none deducted this week)</span>'}</span><span class="v tabular" style="color:${loanLeft > 0 ? '#c0392b' : '#1e8449'};font-weight:700;">${m2(loanLeft)}</span></div>
+    </div>` : ''}
     ${!rec.followUp.cleared ? `<div class="ps-followup"><i class="fa-solid fa-triangle-exclamation"></i> Loan follow-up: ${esc(rec.followUp.note || 'Outstanding loan balance to collect.')}</div>` : ''}
   </div>`;
     }
@@ -7746,7 +7796,7 @@ class="nav-label">Collections</span></a>
     }
     function ppSetAll(on) { document.querySelectorAll('#ppList input').forEach(i => { i.checked = on; }); ppUpdate(); }
     function openPrintPayslips() {
-      if (CURRENT_ROLE !== 'Administrator') return;
+      if (!can('payrollAdmin')) return;
       const p = PAY_PERIODS.find(x => x.id === CURRENT_PERIOD_ID);
       const rows = ppRows();
       if (!rows.length) { showToast('info', 'There are no payslips to print for this week yet'); return; }
@@ -7799,7 +7849,7 @@ class="nav-label">Collections</span></a>
     }
     function openPayslip(empId, periodId, fromHistory) {
       const e = empById(empId); if (!e) return;
-      if (CURRENT_ROLE !== 'Administrator' && empId !== CURRENT_TECH_ID) return;
+      if (!can('payrollAdmin') && empId !== CURRENT_TECH_ID) return;
       const actions = [{ label: 'Print Payslip', primary: true, onClick: printModal }];
       if (fromHistory) actions.unshift({ label: 'Back to history', onClick: () => openPayslipHistory(empId) });
       openModal(`Payslip — ${esc(e.name)}`, payslipSheetHTML(periodId || CURRENT_PERIOD_ID, empId), actions);
@@ -7849,7 +7899,7 @@ class="nav-label">Collections</span></a>
     }
     function openPayslipHistory(empId) {
       const e = empById(empId); if (!e) return;
-      const isAdmin = CURRENT_ROLE === 'Administrator';
+      const isAdmin = can('payrollAdmin');
       const list = PAY_PERIODS.filter(p => payslipFor(p.id, empId) && (isAdmin || p.status === 'released')).slice().reverse();
       const latestRel = list.find(p => p.status === 'released');
       openModal(`Payslip History — ${esc(e.name)}`, list.length ? `<div class="ps-hist-list">${list.map(p => { const ps = payslipFor(p.id, empId); return `
@@ -7861,7 +7911,7 @@ class="nav-label">Collections</span></a>
         </div>`; }).join('')}</div>` : `<div class="empty-state"><i class="fa-solid fa-file-invoice-dollar"></i><p>No payslips yet.</p></div>`, []);
     }
     function deletePayslip(empId, periodId, reopenHistory) {
-      if (CURRENT_ROLE !== 'Administrator') return;
+      if (!can('payrollAdmin')) return;
       const pid = periodId || CURRENT_PERIOD_ID;
       const e = empById(empId), p = PAY_PERIODS.find(x => x.id === pid), rec = (PAYROLL_DATA[pid] || {})[empId];
       if (!e || !p || !rec) return;
@@ -7888,7 +7938,7 @@ class="nav-label">Collections</span></a>
       }, 'Delete Payslip');
     }
     function deletePayWeek(periodId) {
-      if (CURRENT_ROLE !== 'Administrator') return;
+      if (!can('payrollAdmin')) return;
       const p = PAY_PERIODS.find(x => x.id === periodId); if (!p) return;
       if (PAY_PERIODS.length <= 1) { showToast('info', 'Keep at least one pay week — start a new week first, then delete this one'); return; }
       const data = PAYROLL_DATA[periodId] || {};
@@ -7995,7 +8045,8 @@ class="nav-label">Collections</span></a>
           const applied = rec.loanApplied || 0, room = payRound((e.caBalance || 0) + applied), loan = payRound(Math.min(wantLoan, room));
           if (wantLoan > room + 0.004) showToast('info', `${e.name} only owes ${peso(room)} on the loan, so the deduction was set to ${peso(loan)}`);
           if (Math.abs(loan - applied) > 0.004) { e.caBalance = Math.max(0, payRound((e.caBalance || 0) - (loan - applied))); if (e.caBalance <= 0) e.loanWeekly = 0; saveRoster(); }
-          rec.loanPay = loan; rec.loanApplied = loan;
+          if (rec.loanBalanceAfter != null) rec.loanBalanceAfter = Math.max(0, payRound(rec.loanBalanceAfter - (loan - applied)));
+          rec.loanPay = loan; rec.loanApplied = loan; rec.loanSkip = loan <= 0 && room > 0 && (e.loanWeekly || 0) > 0;
           const note = $('#fWkFollow').value.trim();
           rec.followUp = { note, cleared: (rec.cashAdvance === 0 && !rec.loanPay && !note) ? true : rec.followUp.cleared };
           savePayrollData(); closeModal(); renderPayroll(); syncDependentViews();
@@ -8072,7 +8123,7 @@ class="nav-label">Collections</span></a>
     function clShowNeed() { return !isFieldView() && (can('bookingManage') || can('jobManage')); }
     function eventHasTeam(e) { return !!(e.teamId && teamById(e.teamId)) || eventTechs(e).length > 0; }
     function eventTeamLabel(e) {
-      if (e.teamId && teamById(e.teamId)) return teamById(e.teamId).name;
+      if (e.teamId && teamById(e.teamId)) return teamNamesOf(teamById(e.teamId), e.date);
       return eventTechs(e).map(id => empById(id)).filter(Boolean).map(t => t.name).join(', ');
     }
     const clByTime = (a, b) => String(a.date || '9999').localeCompare(String(b.date || '9999')) || String(a.time || '99:99').localeCompare(String(b.time || '99:99')) || String(a.id).localeCompare(String(b.id));
@@ -8304,9 +8355,9 @@ class="nav-label">Collections</span></a>
     function groupEventsByTeam(list) {
       const claimed = new Set();
       const groups = TEAMS.map(team => {
-        const memberIds = team.techIds || [];
         const jobs = list.filter(e => {
           if (e.teamId) return e.teamId === team.id;
+          const memberIds = teamRoster(team, e.date);
           if (!memberIds.length) return false;
           const et = eventTechs(e);
           return et.length > 0 && et.every(id => memberIds.includes(id));
@@ -8337,22 +8388,23 @@ class="nav-label">Collections</span></a>
         ? jobs.map((j, i) => agendaItemHTML(j, teamName, i + 1)).join('')
         : `<p class="ag-empty">No jobs for ${esc(label)} on this day.</p>`;
       const addBtn = (teamId && can('jobManage')) ? `<button type="button" class="btn btn-primary btn-sm ag-addsched" onclick="addScheduleForTeam('${teamId}','${AGENDA_DAY}')"><i class="fa-solid fa-plus"></i> Add schedule</button>` : '';
+      const reassignBtn = (teamId && can('teamManage')) ? `<button type="button" class="btn btn-ghost btn-sm ag-link" onclick="openTeamAssignModal('${teamId}','${AGENDA_DAY}')"><i class="fa-solid fa-pen"></i> Reassign partners</button>` : '';
       const fullLink = teamId ? `<button type="button" class="btn btn-ghost btn-sm ag-link" onclick="openTeamScheduleFromCalendar('${AGENDA_DAY}')"><i class="fa-solid fa-people-group"></i> Open full team schedule</button>` : '';
       return `<div class="ag-team${warn ? ' warn' : ''}${nLive ? '' : ' free'}">
         <button type="button" class="ag-head" data-agkey="${key}" aria-expanded="${open}" aria-controls="agbody_${key}" onclick="agendaToggle('${key}')">
           <i class="fa-solid fa-chevron-down ag-chev" aria-hidden="true"></i>
-          <span class="ag-name">${warn ? '<i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> ' : ''}${(teamId && teamById(teamId)) ? teamChipsHTML(teamById(teamId)) : esc(label)}</span>
+          <span class="ag-name">${warn ? '<i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> ' : ''}${(teamId && teamById(teamId)) ? teamChipsHTML(teamById(teamId), AGENDA_DAY) : esc(label)}</span>
           <span class="ag-dots" aria-hidden="true">${dots}</span>
           <span class="ag-count">${countTxt}</span>
         </button>
-        <div class="ag-body" id="agbody_${key}" ${open ? '' : 'hidden'}>${bodyInner}<div class="ag-actions">${addBtn}${fullLink}</div></div>
+        <div class="ag-body" id="agbody_${key}" ${open ? '' : 'hidden'}>${bodyInner}<div class="ag-actions">${addBtn}${reassignBtn}${fullLink}</div></div>
       </div>`;
     }
     // Teams shown in the day panel: admins see every team (Team 1, Team 2, ...);
     // a technician only sees the teams they belong to.
-        function agendaTeamsVisible(dayList) {
-      if (isFieldView() && CURRENT_TECH_ID) return TEAMS.filter(t => (t.techIds || []).includes(CURRENT_TECH_ID));
-      return TEAMS.filter(t => (t.techIds || []).length || (dayList || []).some(e => e.teamId === t.id));
+        function agendaTeamsVisible(dayList, iso) {
+      if (isFieldView() && CURRENT_TECH_ID) return TEAMS.filter(t => teamRoster(t, iso).includes(CURRENT_TECH_ID));
+      return TEAMS.filter(t => teamRoster(t, iso).length || (t.days && Array.isArray(t.days[iso])) || (dayList || []).some(e => e.teamId === t.id));
     }
     let AGENDA_LAST = { iso: null };
     function showAgenda(iso, list) {
@@ -8361,13 +8413,13 @@ class="nav-label">Collections</span></a>
       $('#agendaDateLabel').textContent = fmtDate(iso);
       const { groups, unassigned } = groupEventsByTeam(list);
       const byTeam = {}; groups.forEach(g => { byTeam[g.team.id] = g.jobs; });
-      const teams = agendaTeamsVisible(list);
+      const teams = agendaTeamsVisible(list, iso);
       if (!teams.length && !unassigned.length) {
         $('#agendaList').innerHTML = `<div class="empty-state"><i class="fa-solid fa-calendar"></i><p>No events on this day</p></div>` + (can('teamManage') ? `<button type="button" class="btn btn-outline btn-sm ag-add" onclick="openAddTeamModal()"><i class="fa-solid fa-plus"></i> Add team</button>` : '');
         return;
       }
       let html = '<p class="ag-hint">Tap a team to see its schedule for this day.</p>';
-      teams.forEach(t => { html += agendaGroupHTML('t_' + t.id, t.name, byTeam[t.id] || [], t.name, false, t.id); });
+      teams.forEach(t => { const nm = teamNamesOf(t, iso); html += agendaGroupHTML('t_' + t.id, nm, byTeam[t.id] || [], nm, false, t.id); });
       if (unassigned.length) html += agendaGroupHTML('none', 'No team assigned', unassigned, null, true);
       if (can('teamManage')) html += `<button type="button" class="btn btn-outline btn-sm ag-add" onclick="openAddTeamModal()"><i class="fa-solid fa-plus"></i> Add team</button>`;
       $('#agendaList').innerHTML = html;
@@ -8392,9 +8444,10 @@ class="nav-label">Collections</span></a>
       openEventModal();
       const t = $('#modalTitleEl'); if (t) t.textContent = `Add Schedule — ${team.name} · ${fmtDate(iso)}`;
       const btn = $('#modalAction0'); if (btn) btn.textContent = 'Add Schedule';
+      if (iso) $('#fEvDate').value = iso;
+      refreshTeamOptions('fEvTeam', 'fEvDate', teamId);
       $('#fEvTeam').value = teamId;
       applyTeamToForm('fEvTeam', 'fEvTechs', updateEvConflictWarning);
-      if (iso) $('#fEvDate').value = iso;
       updateEvConflictWarning();
       const note = $('#fEvNote'); if (note) note.focus();
     }
@@ -8690,13 +8743,14 @@ class="nav-label">Collections</span></a>
     // technicians one by one. The new team's current roster takes over the job.
     function openMoveTeamModal(id) {
       const e = EVENTS.find(x => x.id === id); if (!e) return;
+      window.__moveTeamDate = e.date || '';
       const cust = custById(e.customerId);
       const currentTeam = e.teamId ? teamById(e.teamId) : null;
       const otherTeams = TEAMS.filter(t => t.id !== (e.teamId || ''));
       if (!otherTeams.length) { showToast('info', 'No other teams to move this job to — add one from Manage Teams first.'); return; }
       openModal('Move to a Different Team', `
-    <p style="font-size:13px;color:var(--text-2);margin-bottom:14px;line-height:1.6;">Currently with <b>${currentTeam ? esc(currentTeam.name) : 'no team'}</b>${cust ? ' for ' + esc(cust.name) : ''}. Use this when the assigned technician isn't available — the new team's technicians take over this job.</p>
-    <div class="form-group full"><label>Move To</label><select class="select" id="fMoveTeam" onchange="updateMoveTeamPreview()">${otherTeams.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select></div>
+    <p style="font-size:13px;color:var(--text-2);margin-bottom:14px;line-height:1.6;">Currently with <b>${currentTeam ? esc(teamNamesOf(currentTeam, e.date)) : 'no team'}</b>${cust ? ' for ' + esc(cust.name) : ''}. Use this when the assigned technician isn't available — the new team's technicians take over this job.</p>
+    <div class="form-group full"><label>Move To</label><select class="select" id="fMoveTeam" onchange="updateMoveTeamPreview()">${otherTeams.map(t => `<option value="${t.id}">${esc(teamNamesOf(t, e.date))}</option>`).join('')}</select></div>
     <div id="fMoveTeamPreview" class="cell-muted" style="font-size:12px;margin-top:8px;"></div>
   `, [{
         label: 'Move Job', primary: true, onClick: () => {
@@ -8704,7 +8758,7 @@ class="nav-label">Collections</span></a>
           const newTeam = teamById(newTeamId); if (!newTeam) return;
           const before = { teamId: e.teamId || null, techs: eventTechs(e).slice() };
           e.teamId = newTeamId;
-          e.techs = (newTeam.techIds || []).slice();
+          e.techs = teamRoster(newTeam, e.date).slice();
           delete e.tech;
           const actor = currentActor();
           e.updatedAt = new Date().toISOString();
@@ -8714,13 +8768,13 @@ class="nav-label">Collections</span></a>
           closeDrawer();
           const jobLabel = `${cust ? cust.name : 'the job'} — ${e.note || 'Service job'}`;
           const whenLabel = `${fmtDate(e.date)}${e.time ? ' at ' + fmtTime(e.time) : ''}`;
-          const oldTeamName = before.teamId ? (teamById(before.teamId)?.name || 'no team') : 'no team';
-          recordActivity('TEAM_CHANGED', 'job', e.id, `${actor.label} moved ${jobLabel} from ${oldTeamName} to ${newTeam.name}.`);
-          notifyTechs(techsExcludingActor(before.techs), { type: 'JOB_REMOVED', title: 'Removed from schedule', message: `You were moved off ${jobLabel} · ${whenLabel} — reassigned to ${newTeam.name}.`, entityType: 'job', entityId: e.id, priority: 'high', actionPage: 'calendar' });
+          const oldTeamName = before.teamId ? (teamById(before.teamId) ? teamNamesOf(teamById(before.teamId), e.date) : 'no team') : 'no team';
+          recordActivity('TEAM_CHANGED', 'job', e.id, `${actor.label} moved ${jobLabel} from ${oldTeamName} to ${teamNamesOf(newTeam, e.date)}.`);
+          notifyTechs(techsExcludingActor(before.techs), { type: 'JOB_REMOVED', title: 'Removed from schedule', message: `You were moved off ${jobLabel} · ${whenLabel} — reassigned to ${teamNamesOf(newTeam, e.date)}.`, entityType: 'job', entityId: e.id, priority: 'high', actionPage: 'calendar' });
           notifyTechs(techsExcludingActor(e.techs), { type: 'JOB_ASSIGNED', title: 'New schedule assigned to you', message: `${jobLabel} · ${whenLabel}`, entityType: 'job', entityId: e.id, priority: 'high', actionPage: 'calendar' });
-          notifyAdminsOfTechAction({ type: 'TEAM_CHANGED', title: 'Job moved to a different team', message: `${actor.label} moved ${jobLabel} from ${oldTeamName} to ${newTeam.name}.`, entityType: 'job', entityId: e.id, actionPage: 'schedule' });
+          notifyAdminsOfTechAction({ type: 'TEAM_CHANGED', title: 'Job moved to a different team', message: `${actor.label} moved ${jobLabel} from ${oldTeamName} to ${teamNamesOf(newTeam, e.date)}.`, entityType: 'job', entityId: e.id, actionPage: 'schedule' });
           syncDependentViews();
-          showToast('success', 'Moved to ' + newTeam.name);
+          showToast('success', 'Moved to ' + teamNamesOf(newTeam, e.date));
         }
       }]);
       updateMoveTeamPreview();
@@ -8728,7 +8782,7 @@ class="nav-label">Collections</span></a>
     function updateMoveTeamPreview() {
       const sel = $('#fMoveTeam'); if (!sel) return;
       const t = teamById(sel.value); if (!t) return;
-      const names = (t.techIds || []).map(id => empById(id)?.name).filter(Boolean);
+      const names = teamRoster(t, window.__moveTeamDate).map(id => empById(id)?.name).filter(Boolean);
       $('#fMoveTeamPreview').innerHTML = names.length ? `<i class="fa-solid fa-user-group"></i> ${esc(names.join(', '))}` : `<span style="color:var(--warning);"><i class="fa-solid fa-triangle-exclamation"></i> This team currently has no technicians assigned.</span>`;
     }
 
@@ -8876,7 +8930,7 @@ class="nav-label">Collections</span></a>
       // on it that actually name them — a job sitting on their team but not
       // yet handed to them personally stays invisible until an admin assigns
       // it. Admins see every team, plus a bucket for jobs nobody's claimed.
-      const visibleTeams = isTech ? TEAMS.filter(t => (t.techIds || []).includes(CURRENT_TECH_ID)) : TEAMS.filter(t => (t.techIds || []).length || EVENTS.some(e => e.date === dateEl.value && e.teamId === t.id && e.type !== 'Cancelled'));
+      const visibleTeams = isTech ? TEAMS.filter(t => teamRoster(t, dateIso).includes(CURRENT_TECH_ID)) : TEAMS.filter(t => teamRoster(t, dateIso).length || (t.days && Array.isArray(t.days[dateIso])) || EVENTS.some(e => e.date === dateEl.value && e.teamId === t.id && e.type !== 'Cancelled'));
 
       if (isTech && !visibleTeams.length) {
         board.innerHTML = `<div class="empty-state"><i class="fa-solid fa-people-group"></i><p>You're not on a team yet — ask the office to add you to one.</p></div>`;
@@ -8900,7 +8954,7 @@ class="nav-label">Collections</span></a>
       const allConflictTeamNames = [];
 
       const cards = visibleTeams.map(team => {
-        const memberIds = team.techIds || [];
+        const memberIds = teamRoster(team, dateIso);
         let jobs = dayEvents.filter(e => {
           if (e.teamId) return e.teamId === team.id;
           if (!memberIds.length) return false;
@@ -8918,7 +8972,7 @@ class="nav-label">Collections</span></a>
         const timeCounts = {};
         jobs.forEach(j => { if (j.time) timeCounts[j.time] = (timeCounts[j.time] || 0) + 1; });
         const hasConflict = Object.values(timeCounts).some(c => c > 1);
-        if (hasConflict) allConflictTeamNames.push(team.name);
+        if (hasConflict) allConflictTeamNames.push(teamNamesOf(team, dateIso));
 
         const members = memberIds.map(id => empById(id)).filter(Boolean);
         const rosterLine = members.length
@@ -8965,11 +9019,11 @@ class="nav-label">Collections</span></a>
       <div class="card-head sched-tech-head">
         <div class="sched-tech-who">
           <div class="avatar" style="background:linear-gradient(135deg,var(--navy-light),#1c4a63);">${members.length ? initials(members[0].name) : '<i class="fa-solid fa-people-group"></i>'}</div>
-          <div><h3 style="margin:0;">${teamChipsHTML(team)}</h3><div class="sub">— ${jobs.length} job${jobs.length === 1 ? '' : 's'}<span class="sched-on"> on ${fmtDate(dateIso)}</span></div></div>
+          <div><h3 style="margin:0;">${teamChipsHTML(team, dateIso)}</h3><div class="sub">— ${jobs.length} job${jobs.length === 1 ? '' : 's'}<span class="sched-on"> on ${fmtDate(dateIso)}</span></div></div>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           ${hasConflict ? `<span class="badge badge-danger"><i class="fa-solid fa-triangle-exclamation"></i> Same-time conflict</span>` : ''}
-          ${!can('teamManage') ? '' : `<button class="btn btn-ghost btn-sm" onclick="openTeamAssignModal('${team.id}')"><i class="fa-solid fa-pen"></i> Reassign</button>`}
+          ${!can('teamManage') ? '' : `<button class="btn btn-ghost btn-sm" onclick="openTeamAssignModal('${team.id}','${dateIso}')"><i class="fa-solid fa-pen"></i> Reassign</button>`}
         </div>
       </div>
       ${rows}
@@ -9041,7 +9095,7 @@ class="nav-label">Collections</span></a>
         const rows = dayJobs.map((j, i) => {
           const cust = custById(j.customerId);
           const team = j.teamId ? teamById(j.teamId) : null;
-          const teamLabel = !isTech ? ` — ${team ? esc(team.name) : '<span style="color:var(--warning);">No team assigned</span>'}` : '';
+          const teamLabel = !isTech ? ` — ${team ? esc(teamNamesOf(team, j.date)) : '<span style="color:var(--warning);">No team assigned</span>'}` : '';
           return `
       <div class="sched-job-row" onclick="openScheduleJobDetail('${j.id}')">
         <div class="sched-seq">${ordinal(i + 1)}</div>
@@ -9123,18 +9177,26 @@ class="nav-label">Collections</span></a>
     </div>` : `<p class="cell-muted" style="margin-top:14px;">No customer record linked to this job. Open the job's Edit screen to link one.</p>`}
   `);
     }
-    function teamSelectOptions(selectedTeamId) {
+    function teamSelectOptions(selectedTeamId, iso) {
       let html = `<option value="">— No team / pick technicians manually —</option>`;
-      TEAMS.filter(t => (t.techIds || []).length || t.id === selectedTeamId).forEach(t => {
-        html += `<option value="${t.id}" ${t.id === selectedTeamId ? 'selected' : ''}>${esc(t.name)}</option>`;
+      TEAMS.filter(t => teamRoster(t, iso).length || t.id === selectedTeamId).forEach(t => {
+        html += `<option value="${t.id}" ${t.id === selectedTeamId ? 'selected' : ''}>${esc(teamNamesOf(t, iso))}</option>`;
       });
       return html;
+    }
+    // Team names are the partners on that DATE, so re-label the dropdown whenever the form's date changes.
+    function refreshTeamOptions(selId, dateId, forceId) {
+      const sel = $('#' + selId), d = $('#' + dateId); if (!sel) return;
+      const cur = forceId || sel.value;
+      sel.innerHTML = teamSelectOptions(cur, d ? d.value : '');
+      sel.value = cur;
     }
     function applyTeamToForm(teamSelectId, techMultiId, afterCb) {
       const teamId = $('#' + teamSelectId).value;
       if (!teamId) return;
       const t = teamById(teamId); if (!t) return;
-      const memberIds = t.techIds || [];
+      const dEl = $('#' + (teamSelectId === 'fAcceptTeam' ? 'fAcceptDate' : 'fEvDate'));
+      const memberIds = teamRoster(t, dEl ? dEl.value : '');
       $all('#' + techMultiId + ' input[type=checkbox]').forEach(cb => { cb.checked = memberIds.includes(cb.value); });
       if (afterCb) afterCb();
     }
@@ -9156,7 +9218,7 @@ class="nav-label">Collections</span></a>
       <div class="form-group" style="margin:0;"><label>Who is on this team?</label>${teamTechMultiSelect('teamTechs_' + t.id, t.techIds || [], `updateTeamTechs('${t.id}','teamTechs_${t.id}')`)}<p class="form-hint" style="margin-top:6px;">Click as many technicians as are on this team. The team is named after them, so there is no Team 1 / Team 2 — change this any time.</p></div>
     </div>`).join('');
       return `
-    <p style="font-size:13px;color:var(--text-2);margin-bottom:14px;line-height:1.6;">Pick whoever is actually working together. A team is shown by the technicians' names. Jobs already scheduled to a team automatically follow whoever is on it now.</p>
+    <p style="font-size:13px;color:var(--text-2);margin-bottom:14px;line-height:1.6;">These are each team's DEFAULT partners. To change partners for ONE day only, use Reassign on that day (Team Schedule or Calendar) — other days are not affected. Days that already have jobs keep their current partners when you change a default.</p>
     <div id="teamsManageRows">${rows || '<p class="cell-muted">No teams yet — add one below.</p>'}</div>
     <button class="btn btn-outline btn-sm" style="margin-top:6px;" onclick="addTeam()"><i class="fa-solid fa-plus"></i> Add Team</button>
   `;
@@ -9180,16 +9242,18 @@ class="nav-label">Collections</span></a>
     // keep whatever technicians they were assigned at the time, exactly as
     // before, so an existing schedule can never be silently corrupted by a
     // later roster change.
-    function notifyTeamRosterChange(t, beforeIds) {
-      const added = (t.techIds || []).filter(x => !beforeIds.includes(x));
-      const removed = beforeIds.filter(x => !(t.techIds || []).includes(x));
+    function notifyTeamRosterChange(t, beforeIds, iso) {
+      const now = teamRoster(t, iso);
+      const added = now.filter(x => !beforeIds.includes(x));
+      const removed = beforeIds.filter(x => !now.includes(x));
       if (!added.length && !removed.length) return;
       const actor = currentActor();
+      const nm = teamNamesOf(t, iso), onDay = iso ? ' on ' + fmtDate(iso) : '';
       const addedNames = added.map(x => empById(x)?.name).filter(Boolean).join(', ');
       const removedNames = removed.map(x => empById(x)?.name).filter(Boolean).join(', ');
-      recordActivity('TEAM_ROSTER_CHANGED', 'team', t.id, `${actor.label} updated ${t.name}'s roster.${addedNames ? ' Added: ' + addedNames + '.' : ''}${removedNames ? ' Removed: ' + removedNames + '.' : ''}`);
-      notifyTechs(techsExcludingActor(added), { type: 'TEAM_CHANGED', title: 'You were added to a team', message: `Your team is now: ${t.name}.`, entityType: 'team', entityId: t.id, actionPage: 'schedule' });
-      notifyTechs(techsExcludingActor(removed), { type: 'TEAM_CHANGED', title: 'You were removed from a team', message: `You are no longer on the team with ${t.name || 'the others'}. Jobs already scheduled to you are unaffected.`, entityType: 'team', entityId: t.id, actionPage: 'schedule' });
+      recordActivity('TEAM_ROSTER_CHANGED', 'team', t.id, `${actor.label} updated the partners${onDay}: ${nm}.${addedNames ? ' Added: ' + addedNames + '.' : ''}${removedNames ? ' Removed: ' + removedNames + '.' : ''}`);
+      notifyTechs(techsExcludingActor(added), { type: 'TEAM_CHANGED', title: 'You were added to a team', message: `Your team${onDay} is now: ${nm}.`, entityType: 'team', entityId: t.id, actionPage: 'schedule' });
+      notifyTechs(techsExcludingActor(removed), { type: 'TEAM_CHANGED', title: 'You were removed from a team', message: `You are no longer on the team${onDay} with ${nm || 'the others'}. Jobs already scheduled to you are unaffected.`, entityType: 'team', entityId: t.id, actionPage: 'schedule' });
     }
     function removeTeam(id) {
       const t = teamById(id); if (!t) return;
@@ -9212,29 +9276,41 @@ class="nav-label">Collections</span></a>
       renderTechSchedule();
       syncDependentViews();
     }
+    // Before the DEFAULT roster changes, lock in the current partners on every date that already has jobs for this team,
+    // so changing the default can never rewrite (or orphan) a day that is already scheduled.
+    function freezeTeamDays(t) {
+      if (!t.days) t.days = {};
+      EVENTS.forEach(e => { if (e.teamId === t.id && e.date && !Array.isArray(t.days[e.date])) t.days[e.date] = (t.techIds || []).slice(); });
+    }
     function updateTeamTechs(id, multiId) {
       const t = teamById(id); if (!t) return;
       const before = (t.techIds || []).slice();
+      freezeTeamDays(t);
       t.techIds = selectedTechs(multiId);
       saveTeams();
       notifyTeamRosterChange(t, before);
       renderTechSchedule();
       syncDependentViews();
     }
-    function openTeamAssignModal(teamId) {
+    // Changes the partners for ONE date only (the date it was opened from: Team Schedule day or Calendar day).
+    function openTeamAssignModal(teamId, iso) {
       const t = teamById(teamId); if (!t) return;
-      openModal(`Reassign — ${esc(t.name)}`, `
-    <p style="font-size:13px;color:var(--text-2);margin-bottom:14px;line-height:1.6;">Who's actually on ${esc(t.name)} today? Pick as many as you need — this updates the team roster everywhere it's used, including jobs already scheduled to this team.</p>
-    <div class="form-group full">${teamTechMultiSelect('fTeamTechs', t.techIds || [])}</div>
+      if (!iso) { const sd = $('#scheduleDate'); iso = (sd && sd.value) || AGENDA_DAY || toISODate(TODAY); }
+      openModal(`Reassign partners — ${esc(fmtDate(iso))}`, `
+    <p style="font-size:13px;color:var(--text-2);margin-bottom:14px;line-height:1.6;">Who is on ${esc(teamNamesOf(t, iso))} on <b>${esc(fmtDate(iso))}</b>? This changes <b>only this date</b>. Other days keep their own partners, and jobs already scheduled on other days are not touched.</p>
+    <div class="form-group full">${teamTechMultiSelect('fTeamTechs', teamRoster(t, iso))}</div>
   `, [{
         label: 'Save', primary: true, onClick: () => {
-          const before = (t.techIds || []).slice();
-          t.techIds = selectedTechs('fTeamTechs');
+          const before = teamRoster(t, iso).slice();
+          if (!t.days) t.days = {};
+          t.days[iso] = selectedTechs('fTeamTechs');
           saveTeams();
           closeModal();
-          notifyTeamRosterChange(t, before);
+          notifyTeamRosterChange(t, before, iso);
+          const keep = AGENDA_LAST.iso;
           syncDependentViews();
-          showToast('success', t.name + ' roster updated');
+          if (keep) { AGENDA_LAST = { iso: keep }; refreshAgendaKeepDay('t_' + t.id); }
+          showToast('success', 'Partners updated for ' + fmtDate(iso) + ' only');
         }
       }]);
     }
@@ -9255,9 +9331,9 @@ class="nav-label">Collections</span></a>
     <div class="form-grid">
       <div class="form-group full"><label>Customer</label><select class="select" id="fEvCust">${customerOptions(presetCustomerId || '')}</select>${presetCust ? `<p class="form-hint" style="margin-top:6px;">Booking this directly for ${esc(presetCust.name)} — it'll land in their existing customer record, not a new one.</p>` : ''}</div>
       <div class="form-group full"><label>Job Description</label><input class="input" id="fEvNote" placeholder="e.g. Split-type Cleaning, Monthly PM (30 Rooms)"></div>
-      <div class="form-group full"><label>Team</label><select class="select" id="fEvTeam" onchange="applyTeamToForm('fEvTeam','fEvTechs',updateEvConflictWarning)">${teamSelectOptions('')}</select><p class="form-hint" style="margin-top:6px;">Picking a team fills in its technicians below — no need to know exactly who in advance.</p></div>
+      <div class="form-group full"><label>Team</label><select class="select" id="fEvTeam" onchange="applyTeamToForm('fEvTeam','fEvTechs',updateEvConflictWarning)">${teamSelectOptions('', toISODate(TODAY))}</select><p class="form-hint" style="margin-top:6px;">Picking a team fills in its technicians below — no need to know exactly who in advance.</p></div>
       <div class="form-group full"><label>Assigned Technicians <span style="font-weight:400;color:var(--text-3);">(optional until the job goes Ongoing)</span></label>${techMultiSelect('fEvTechs', [], 'updateEvConflictWarning')}<p class="form-hint" style="margin-top:6px;">Click as many technicians as are on this job. Leave blank if nobody's assigned yet.</p></div>
-      <div class="form-group"><label>Date <span style="font-weight:400;color:var(--text-3);">(optional)</span></label><input class="input" type="date" id="fEvDate" value="${toISODate(TODAY)}" oninput="updateEvConflictWarning()"></div>
+      <div class="form-group"><label>Date <span style="font-weight:400;color:var(--text-3);">(optional)</span></label><input class="input" type="date" id="fEvDate" value="${toISODate(TODAY)}" oninput="refreshTeamOptions('fEvTeam','fEvDate');applyTeamToForm('fEvTeam','fEvTechs');updateEvConflictWarning()"></div>
       <div class="form-group"><label>Schedule order <span style="font-weight:400;color:var(--text-3);">(optional)</span></label>${slotSelectHTML('fEvTime', '', 'onchange="updateEvConflictWarning()"')}</div>
       <div class="form-group full"><label>Status</label><select class="select" id="fEvType">${statusOptionsHTML('Confirmed')}</select></div>
     </div>
@@ -9295,9 +9371,9 @@ class="nav-label">Collections</span></a>
       <div class="form-group"><label>Service Type <span style="font-weight:400;color:var(--text-3);">(optional)</span></label><input class="input" id="fEvServiceType" value="${esc(e.serviceType || '')}" placeholder="e.g. Aircon Cleaning"></div>
       <div class="form-group"><label>Property Type <span style="font-weight:400;color:var(--text-3);">(optional)</span></label><input class="input" id="fEvPropertyType" value="${esc(e.propertyType || '')}" placeholder="e.g. Residential"></div>
       <div class="form-group full"><label>Aircon Type <span style="font-weight:400;color:var(--text-3);">(optional)</span></label><input class="input" id="fEvAirconType" value="${esc(e.airconType || '')}" placeholder="e.g. Split Type (Inverter)"></div>
-      <div class="form-group full"><label>Team</label><select class="select" id="fEvTeam" onchange="applyTeamToForm('fEvTeam','fEvTechs',updateEvConflictWarning)">${teamSelectOptions(e.teamId || '')}</select><p class="form-hint" style="margin-top:6px;">Picking a team fills in its technicians below — no need to know exactly who in advance.</p></div>
+      <div class="form-group full"><label>Team</label><select class="select" id="fEvTeam" onchange="applyTeamToForm('fEvTeam','fEvTechs',updateEvConflictWarning)">${teamSelectOptions(e.teamId || '', e.date || '')}</select><p class="form-hint" style="margin-top:6px;">Picking a team fills in its technicians below — no need to know exactly who in advance.</p></div>
       <div class="form-group full"><label>Assigned Technicians <span style="font-weight:400;color:var(--text-3);">(optional until the job goes Ongoing)</span></label>${techMultiSelect('fEvTechs', eventTechs(e), 'updateEvConflictWarning')}<p class="form-hint" style="margin-top:6px;">Click as many technicians as are on this job. Leave everyone unclicked if nobody's available yet — it'll show as "Needs Scheduling" until you assign someone.</p></div>
-      <div class="form-group"><label>Date <span style="font-weight:400;color:var(--text-3);">(optional)</span></label><input class="input" type="date" id="fEvDate" value="${e.date || ''}" oninput="updateEvConflictWarning()"></div>
+      <div class="form-group"><label>Date <span style="font-weight:400;color:var(--text-3);">(optional)</span></label><input class="input" type="date" id="fEvDate" value="${e.date || ''}" oninput="refreshTeamOptions('fEvTeam','fEvDate');updateEvConflictWarning()"></div>
       <div class="form-group"><label>Schedule order <span style="font-weight:400;color:var(--text-3);">(optional)</span></label>${slotSelectHTML('fEvTime', e.time || '', 'onchange="updateEvConflictWarning()"')}</div>
       <div class="form-group"><label>Status</label><select class="select" id="fEvType">${statusOptionsHTML(e.type)}</select></div>
     </div>
@@ -9376,7 +9452,7 @@ class="nav-label">Collections</span></a>
               notifyTechs(techsExcludingActor(keptTechs), { type: rType, title: rTitle, message: rMsg, entityType: 'job', entityId: e.id, priority: 'high', actionPage: 'calendar' });
             }
             if (teamChanged && !addedTechs.length && !removedTechs.length) {
-              const teamName = e.teamId ? (teamById(e.teamId)?.name || 'a team') : 'no team';
+              const teamName = e.teamId ? (teamById(e.teamId) ? teamNamesOf(teamById(e.teamId), e.date) : 'a team') : 'no team';
               recordActivity('TEAM_CHANGED', 'job', e.id, `${actor.label} set ${jobLabel} to ${teamName}.`);
             }
             if (before.customerId !== e.customerId) {
@@ -10291,8 +10367,9 @@ class="nav-label">Collections</span></a>
         announceManage: ['postAnnouncement', 'toggleAnnouncementPin', 'deleteAnnouncement'],
         settingsManage: ['saveCompanyInfo', 'savePayrollDefaults'],
         export: ['exportToCSV'],
-        admin: ['openAccountModal', 'saveAccount', 'resetAccountPassword', 'toggleAcctStatus', 'openNewPayPeriod', 'confirmReleasePayroll', 'releasePayrollPeriod',
-          'openAdjustBalanceModal', 'setExactCaBalance', 'adjustCaBalance', 'openEditWeekModal', 'openFollowUpModal', 'togglePerm', 'setAllTechPerms', 'selectPermRole'],
+        userAdmin: ['openAccountModal', 'saveAccount', 'resetAccountPassword', 'toggleAcctStatus', 'togglePerm', 'setAllTechPerms', 'selectPermRole'],
+        payrollAdmin: ['openNewPayPeriod', 'confirmReleasePayroll', 'releasePayrollPeriod', 'openAdjustBalanceModal', 'setExactCaBalance', 'adjustCaBalance', 'openEditWeekModal'],
+        admin: ['openFollowUpModal'],
       };
       Object.keys(PERM_GUARDS).forEach(key => PERM_GUARDS[key].forEach(name => {
         const fn = window[name];
