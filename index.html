@@ -4075,7 +4075,7 @@ class="nav-label">Collections</span></a>
                 <th>Rate / hr</th>
                 <th>Cash Advance</th>
                 <th>Loan Deduction</th>
-                <th>Loan Balance</th>
+                <th title="What is still owed after this week's deduction">Loan Balance</th>
                 <th>Loan follow-up</th>
                 <th>Net Total</th>
                 <th></th>
@@ -7456,6 +7456,14 @@ class="nav-label">Collections</span></a>
     }
     /* ---------- Cash Advance: recorded on a date, deducted automatically in the pay week that includes that date ---------- */
     function loanRestoreAmount(rec) { return payRound((rec.loanApplied !== undefined ? (rec.loanApplied || 0) : (rec.cashAdvance || 0)) + (rec.caApplied || 0)); }
+    // What a person still owes AS OF a pay week (after that week's deduction), so the number goes DOWN from week to week - the same number the payslip shows.
+    // Weeks that never stored one fall back to today's balance.
+    function loanBalanceFor(rec, e) { return rec && rec.loanBalanceAfter != null ? payRound(rec.loanBalanceAfter) : payRound((e && e.caBalance) || 0); }
+    function loanBalCellHTML(e, ps) {   // the "Loan Balance" cell of the payroll table
+      const bal = loanBalanceFor(ps.rec, e), now = payRound(e.caBalance || 0);
+      const tip = (Math.abs(bal - now) > 0.004 ? 'Left after this week\'s deduction. ' + e.name + ' owes ' + peso(now) + ' right now. ' : '') + 'Click to adjust balance';
+      return `<td class="tabular" style="cursor:pointer;${bal > 0 ? 'color:var(--red-light);font-weight:700;' : ''}" onclick="openAdjustBalanceModal('${e.id}')" title="${esc(tip)}">${bal > 0 ? peso(bal) : '—'}</td>`;
+    }
     function openCashAdvanceModal(preId) {
       if (!can('payrollAdmin')) return;
       const opts = EMPLOYEES.slice().sort((a, b) => a.name.localeCompare(b.name)).map(e => `<option value="${esc(e.id)}"${e.id === preId ? ' selected' : ''}>${esc(e.name)}</option>`).join('');
@@ -7564,7 +7572,7 @@ class="nav-label">Collections</span></a>
         <td class="tabular">${peso(ps.rateHr)}</td>
         <td class="tabular">${ps.rec.cashAdvance ? peso(ps.rec.cashAdvance) : '—'}</td>
         <td class="tabular">${ps.rec.loanPay ? peso(ps.rec.loanPay) : '—'}</td>
-        <td class="tabular" style="cursor:pointer;${e.caBalance > 0 ? 'color:var(--red-light);font-weight:700;' : ''}" onclick="openAdjustBalanceModal('${e.id}')" title="Click to adjust balance">${e.caBalance > 0 ? peso(e.caBalance) : '—'}</td>
+        ${loanBalCellHTML(e, ps)}
         <td>${ps.rec.followUp.cleared ? badge('Cleared') : `<span style="cursor:pointer;" onclick="openFollowUpModal('${e.id}')">${badge('Pending')}</span>`}</td>
         <td class="tabular cell-primary">${peso(ps.net)}</td>
         <td style="white-space:nowrap;">
@@ -7968,6 +7976,7 @@ class="nav-label">Collections</span></a>
         const prev = { caBalance: e.caBalance, loanWeekly: e.loanWeekly };
         delete PAYROLL_DATA[pid][empId];
         if (restore > 0) { e.caBalance = Math.round(((e.caBalance || 0) + restore) * 100) / 100; saveRoster(); }
+        try { syncLoanChain(e, true); } catch (x) { console.warn('[7 Majestic] loan chain', x); }
         savePayrollData();
         recordActivity('PAYROLL_DELETED', 'employee', empId, `${currentActor().label} deleted ${e.name}'s payslip for ${p.label}.`);
         renderPayroll(); syncDependentViews();
@@ -7976,6 +7985,7 @@ class="nav-label">Collections</span></a>
           label: 'Undo', onClick: () => {
             (PAYROLL_DATA[pid] = PAYROLL_DATA[pid] || {})[empId] = rec;
             if (restore > 0) { e.caBalance = prev.caBalance; e.loanWeekly = prev.loanWeekly; saveRoster(); }
+            try { syncLoanChain(e, true); } catch (x) { console.warn('[7 Majestic] loan chain', x); }
             savePayrollData();
             recordActivity('PAYROLL_RESTORED', 'employee', empId, `${currentActor().label} restored ${e.name}'s payslip for ${p.label}.`);
             renderPayroll(); syncDependentViews();
@@ -7999,6 +8009,7 @@ class="nav-label">Collections</span></a>
         const snap = {};
         Object.keys(restoreMap).forEach(id => { const e = empById(id); snap[id] = { caBalance: e.caBalance, loanWeekly: e.loanWeekly }; e.caBalance = Math.round(((e.caBalance || 0) + restoreMap[id]) * 100) / 100; });
         PAY_PERIODS.splice(idx, 1); delete PAYROLL_DATA[periodId];
+        Object.keys(restoreMap).forEach(id => { try { syncLoanChain(empById(id), true); } catch (x) { console.warn('[7 Majestic] loan chain', x); } });
         if (wasCurrent) { const d = PAY_PERIODS.find(x => x.status === 'draft'); CURRENT_PERIOD_ID = d ? d.id : PAY_PERIODS[PAY_PERIODS.length - 1].id; }
         savePayPeriods(); savePayrollData(); if (restoreTotal > 0) saveRoster();
         recordActivity('PAYROLL_DELETED', 'payroll', periodId, `${currentActor().label} deleted the pay week ${p.label}.`);
@@ -8007,6 +8018,7 @@ class="nav-label">Collections</span></a>
           label: 'Undo', onClick: () => {
             PAY_PERIODS.splice(Math.min(idx, PAY_PERIODS.length), 0, p); PAYROLL_DATA[periodId] = data;
             Object.keys(snap).forEach(id => { const e = empById(id); if (e) { e.caBalance = snap[id].caBalance; e.loanWeekly = snap[id].loanWeekly; } });
+            Object.keys(snap).forEach(id => { try { syncLoanChain(empById(id), true); } catch (x) { console.warn('[7 Majestic] loan chain', x); } });
             if (wasCurrent) CURRENT_PERIOD_ID = periodId;
             savePayPeriods(); savePayrollData(); if (restoreTotal > 0) saveRoster();
             recordActivity('PAYROLL_RESTORED', 'payroll', periodId, `${currentActor().label} restored the pay week ${p.label}.`);
@@ -9961,7 +9973,7 @@ class="nav-label">Collections</span></a>
     function exportToCSV(kind) {
       let rows = [], filename = kind + '-' + toISODate(new Date()) + '.csv';
       if (kind === 'employees') { rows = [['ID', 'Name', 'Position', 'Role', 'Status', 'Hire Date', 'Phone', 'Rate/hr', 'OT Rate/hr']]; EMPLOYEES.forEach(e => rows.push([e.id, e.name, e.position, (e.role === 'Admin' ? 'Administrator' : e.role), e.status, e.hire, e.phone, e.rateHr, e.otRateHr])); }
-      else if (kind === 'payroll') { rows = [['Employee', 'Total Hrs', 'OT Hrs', 'Rate/hr', 'OT Rate/hr', 'Cash Advance', 'Loan Deduction', 'Loan Balance', 'Savings', 'Others', 'Others Note', 'Loan follow-up', 'Net Total']]; EMPLOYEES.forEach(e => { const ps = payslipFor(CURRENT_PERIOD_ID, e.id); if (!ps) return; rows.push([e.name, ps.rec.totalHrs, ps.rec.otHrs, ps.rateHr, ps.otRateHr, ps.rec.cashAdvance || 0, ps.rec.loanPay || 0, e.caBalance || 0, ps.rec.savings || 0, ps.rec.others || 0, ps.rec.othersNote || '', ps.rec.followUp.cleared ? 'Cleared' : (ps.rec.followUp.note || 'Pending'), ps.net]); }); }
+      else if (kind === 'payroll') { rows = [['Employee', 'Total Hrs', 'OT Hrs', 'Rate/hr', 'OT Rate/hr', 'Cash Advance', 'Loan Deduction', 'Loan Balance', 'Savings', 'Others', 'Others Note', 'Loan follow-up', 'Net Total']]; EMPLOYEES.forEach(e => { const ps = payslipFor(CURRENT_PERIOD_ID, e.id); if (!ps) return; rows.push([e.name, ps.rec.totalHrs, ps.rec.otHrs, ps.rateHr, ps.otRateHr, ps.rec.cashAdvance || 0, ps.rec.loanPay || 0, loanBalanceFor(ps.rec, e), ps.rec.savings || 0, ps.rec.others || 0, ps.rec.othersNote || '', ps.rec.followUp.cleared ? 'Cleared' : (ps.rec.followUp.note || 'Pending'), ps.net]); }); }
       else if (kind === 'customers') { rows = [['ID', 'Name', 'Phone', 'Address', 'Barangay', 'City', 'Unit/Service', 'Property Type', 'Preferred Service', 'Aircon Type', 'Status', 'Last Service', 'Next Due']]; CUSTOMERS.forEach(c => rows.push([c.id, c.name, c.phone, c.address, c.barangay || '', c.city || '', c.unit, c.propertyType || '', c.preferredServiceType || '', c.airconType || '', c.status, c.lastService, c.nextService])); }
       else if (kind === 'bookings') { rows = [['Booking ID', 'Customer', 'Phone', 'Service Type', 'Property Type', 'Aircon Type', 'Preferred Date', 'Preferred Time', 'Scheduled Date', 'Scheduled Time', 'Status', 'Source', 'Customer Details']]; EVENTS.forEach(e => { const c = custById(e.customerId); rows.push([e.bookingId || e.id, c ? c.name : '', c ? c.phone : '', e.serviceType || '', e.propertyType || '', e.airconType || '', e.preferredDate || '', e.preferredTime || '', e.date || '', e.time || '', e.type, e.source || 'admin', e.customerDetails || '']); }); }
       const csv = rows.map(r => r.map(v => `"${csvSafeCell(v).replace(/"/g, '""')}"`).join(',')).join('\n');
