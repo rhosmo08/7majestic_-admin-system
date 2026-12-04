@@ -3890,6 +3890,19 @@
       .ca-clear .ca-name, .ca-clear .ca-owes { align-self: center; }
       .ca-more { margin-top: 4px; padding: 8px; }
     }
+
+    /* Cash Advance & Loan history: the note typed on the forms stays readable afterwards */
+    .ca-cellnote { margin-top: 2px; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 400; line-height: 1.35; color: var(--text-3); }
+    .ch-filter { margin-bottom: 12px; }
+    .ch-count { margin: 0 0 2px; font-size: 12px; color: var(--text-3); }
+    .ch-row { align-items: flex-start; }
+    .ch-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+    .ch-name { font-size: 13px; font-weight: 600; color: var(--text-1); }
+    .ch-note { margin-top: 4px; font-size: 13px; line-height: 1.4; color: var(--text-1); overflow-wrap: anywhere; }
+    .ch-note.ch-none { color: var(--text-3); }
+    .ch-meta { margin-top: 3px; font-size: 11.5px; line-height: 1.4; color: var(--text-3); }
+    .ch-amt { flex: none; text-align: right; font-size: 13px; font-weight: 700; white-space: nowrap; }
+    .ch-amt small { display: block; max-width: 150px; font-size: 11px; font-weight: 400; color: var(--text-3); white-space: normal; }
   </style>
 </head>
 
@@ -4043,6 +4056,7 @@ class="nav-label">Collections</span></a>
             <button class="btn btn-ghost btn-sm" onclick="openNewPayPeriod()"><i class="fa-solid fa-plus"></i>New
               Week</button>
             <button class="btn btn-ghost btn-sm" onclick="openCashAdvanceModal()"><i class="fa-solid fa-hand-holding-dollar"></i>Cash Advance</button>
+            <button class="btn btn-ghost btn-sm" onclick="openCashLoanHistory()"><i class="fa-solid fa-clock-rotate-left"></i>Advance &amp; Loan History</button>
             <button class="btn btn-ghost btn-sm" onclick="exportToCSV('payroll')"><i
                 class="fa-solid fa-download"></i>Export</button>
             <button class="btn btn-ghost btn-sm" onclick="openPrintPayslips()"><i class="fa-solid fa-print" aria-hidden="true"></i>Print Payslips</button>
@@ -5094,6 +5108,7 @@ class="nav-label">Collections</span></a>
       if (e.password === undefined) e.password = null;
       if (e.caBalance === undefined || e.caBalance === null) e.caBalance = 0;
       if (e.loanWeekly === undefined || e.loanWeekly === null) e.loanWeekly = 0;
+      if (!Array.isArray(e.loanHistory)) e.loanHistory = [];
       return e;
     }
         async function loadRosterFromStorage() {
@@ -6320,6 +6335,7 @@ class="nav-label">Collections</span></a>
     ${e.caBalance > 0 && e.loanWeekly > 0 ? `<div class="detail-row" data-pm="rates"><span class="k">Weekly Deduction</span><span class="v">${peso(e.loanWeekly)} / week</span></div>` : ''}
     ${ps ? `<div class="detail-row" data-pm="rates"><span class="k">This week's net pay</span><span class="v" style="color:var(--success);">${peso(ps.net)}</span></div>
     <div class="detail-row" data-pm="rates"><span class="k">Loan follow-up</span><span class="v">${ps.rec.followUp.cleared ? badge('Cleared') : badge('Pending')}</span></div>` : ''}
+    <button class="btn btn-ghost btn-sm" data-pm="payrollAdmin" style="width:100%;justify-content:center;margin-top:14px;" onclick="closeDrawer();openCashLoanHistory('${e.id}')"><i class="fa-solid fa-clock-rotate-left"></i>Cash advance &amp; loan history</button>
     <div style="display:flex;gap:8px;margin-top:18px;">
       <button class="btn btn-ghost btn-sm" data-pm="empManage" style="flex:1;justify-content:center;" onclick="openEmployeeModal('${e.id}')"><i class="fa-solid fa-pen"></i>Edit</button>
       <button class="btn btn-ghost btn-sm" data-pm="payrollAdmin" style="flex:1;justify-content:center;" onclick="closeDrawer();goToPage('payroll');setTimeout(()=>openPayslip('${e.id}'),150);"><i class="fa-solid fa-file-invoice-dollar"></i>Payslip</button>
@@ -7464,6 +7480,86 @@ class="nav-label">Collections</span></a>
       const tip = (Math.abs(bal - now) > 0.004 ? 'Left after this week\'s deduction. ' + e.name + ' owes ' + peso(now) + ' right now. ' : '') + 'Click to adjust balance';
       return `<td class="tabular" style="cursor:pointer;${bal > 0 ? 'color:var(--red-light);font-weight:700;' : ''}" onclick="openAdjustBalanceModal('${e.id}')" title="${esc(tip)}">${bal > 0 ? peso(bal) : '—'}</td>`;
     }
+    /* ---------- Cash Advance & Loan HISTORY ----------
+       The Note typed on the Cash Advance form is saved with that advance (inside the pay week it is deducted in), and the Note on the
+       Loan form is saved with that loan action (on the employee). Everything below only READS them back, so notes saved earlier show up too. */
+    const CH_KINDS = {
+      'advance': { label: 'Cash advance', cls: 'badge-warning' },
+      'loan-new': { label: 'New loan', cls: 'badge-info' },
+      'loan-repay': { label: 'Loan repayment', cls: 'badge-success' },
+      'loan-weekly': { label: 'Weekly deduction', cls: 'badge-muted' },
+      'loan-fix': { label: 'Balance corrected', cls: 'badge-muted' }
+    };
+    function cashAdvanceNoteHTML(rec) {   // the purpose(s) of this week's cash advance(s), small and grey under the amount in the payroll table
+      const notes = (rec && Array.isArray(rec.advances) ? rec.advances : []).filter(a => a && a.note).map(a => String(a.note));
+      if (!notes.length) return '';
+      const all = notes.join(' • ');
+      return `<div class="ca-cellnote" title="${esc(all)}">${esc(all)}</div>`;
+    }
+    function loanLogAdd(e, entry) {   // remember one loan action (new loan, repayment, weekly change, correction) together with its note
+      if (!e) return;
+      if (!Array.isArray(e.loanHistory)) e.loanHistory = [];
+      e.loanHistory.push(Object.assign({ ts: new Date().toISOString(), date: toISODate(new Date()), by: currentActor().label }, entry));
+      if (e.loanHistory.length > 500) e.loanHistory.splice(0, e.loanHistory.length - 500);
+    }
+    function cashLoanHistoryRows(empId) {   // every recorded cash advance and loan action, newest first; empId '' = everyone
+      const rows = [];
+      Object.keys(PAYROLL_DATA || {}).forEach(pid => {
+        const wk = PAY_PERIODS.find(x => x.id === pid), data = PAYROLL_DATA[pid] || {};
+        Object.keys(data).forEach(id => {
+          const e = empById(id), rec = data[id];
+          if (!e || !rec || !Array.isArray(rec.advances) || (empId && id !== empId)) return;
+          const given = payRound(rec.advances.reduce((sum, a) => sum + (a ? Number(a.amount) || 0 : 0), 0)), now = payRound(rec.cashAdvance || 0);
+          rec.advances.forEach((a, i) => {
+            if (!a) return;
+            rows.push({ kind: 'advance', empId: id, name: e.name, date: a.date || (wk ? wk.start : ''), ts: '', ord: i, amount: Number(a.amount) || 0, note: String(a.note || '').trim(), by: a.by || '', week: wk ? wk.label : '', payDown: !!a.payDown, changedTo: (now + 0.004 < given) ? now : null });
+          });
+        });
+      });
+      EMPLOYEES.forEach(e => {
+        if (empId && e.id !== empId) return;
+        (Array.isArray(e.loanHistory) ? e.loanHistory : []).forEach((h, i) => {
+          if (!h) return;
+          rows.push({ kind: 'loan-' + h.type, empId: e.id, name: e.name, date: h.date || String(h.ts || '').slice(0, 10), ts: h.ts || '', ord: i, amount: Number(h.amount) || 0, note: String(h.note || '').trim(), by: h.by || '', balanceAfter: h.balanceAfter, weekly: h.weekly, from: h.from, to: h.to });
+        });
+      });
+      return rows.sort((a, b) => String(b.date).localeCompare(String(a.date)) || String(b.ts).localeCompare(String(a.ts)) || (b.ord - a.ord));
+    }
+    function cashLoanHistoryRowHTML(r, showName) {
+      const k = CH_KINDS[r.kind] || { label: 'Loan', cls: 'badge-muted' };
+      let amt = peso(r.amount), sub = '';
+      if (r.kind === 'advance') sub = [r.payDown ? 'also paid toward the loan' : '', r.changedTo !== null ? 'payslip later edited to ' + peso(r.changedTo) : ''].filter(Boolean).join(' · ');
+      else if (r.kind === 'loan-weekly') { amt = peso(r.weekly || 0); sub = 'per week'; }
+      else if (r.kind === 'loan-fix') { amt = peso(r.to || 0); sub = 'was ' + peso(r.from || 0); }
+      else if (r.balanceAfter != null) sub = 'balance now ' + peso(r.balanceAfter);
+      const meta = [fmtDate(r.date), r.kind === 'advance' && r.week ? 'deducted in ' + r.week : '', r.by ? 'by ' + r.by : ''].filter(Boolean).map(x => esc(x)).join(' · ');
+      return `<div class="ps-hist-row ch-row">
+        <div class="ps-hist-main">
+          <div class="ch-top">${showName ? `<span class="ch-name">${esc(r.name)}</span>` : ''}<span class="badge ${k.cls}">${esc(k.label)}</span></div>
+          <div class="ch-note${r.note ? '' : ' ch-none'}">${r.note ? esc(r.note) : 'No note'}</div>
+          <div class="ch-meta">${meta}</div>
+        </div>
+        <div class="ch-amt tabular">${amt}${sub ? `<small>${esc(sub)}</small>` : ''}</div>
+      </div>`;
+    }
+    function renderCashLoanHistoryList() {
+      const box = $('#clHistList'); if (!box) return;
+      const sel = $('#fCHEmp'), id = sel ? sel.value : '', rows = cashLoanHistoryRows(id);
+      box.innerHTML = rows.length
+        ? `<div class="ch-count">${rows.length} record${rows.length === 1 ? '' : 's'}, newest first</div><div class="ps-hist-list">${rows.map(r => cashLoanHistoryRowHTML(r, !id)).join('')}</div>`
+        : `<div class="empty-state"><i class="fa-solid fa-hand-holding-dollar"></i><p>${id ? 'Nothing recorded for this employee yet.' : 'No cash advances or loans recorded yet.'}<br>Write a note when you record one and it will show up here.</p></div>`;
+    }
+    function openCashLoanHistory(empId) {   // empId = open it already filtered to that employee
+      if (!can('payrollAdmin')) return;
+      const opts = EMPLOYEES.slice().sort((a, b) => a.name.localeCompare(b.name)).map(e => `<option value="${esc(e.id)}"${e.id === empId ? ' selected' : ''}>${esc(e.name)}</option>`).join('');
+      openModal('Cash Advance &amp; Loan History', `
+    <div class="form-group ch-filter"><label for="fCHEmp">Employee</label><select class="select" id="fCHEmp" onchange="renderCashLoanHistoryList()"><option value="">All employees</option>${opts}</select></div>
+    <div id="clHistList"></div>
+    <p class="form-hint" style="margin-top:12px;">Each entry shows the note that was typed when it was recorded.</p>
+  `, []);
+      $('#modalBox').classList.add('wide');
+      renderCashLoanHistoryList();
+    }
     function openCashAdvanceModal(preId) {
       if (!can('payrollAdmin')) return;
       const opts = EMPLOYEES.slice().sort((a, b) => a.name.localeCompare(b.name)).map(e => `<option value="${esc(e.id)}"${e.id === preId ? ' selected' : ''}>${esc(e.name)}</option>`).join('');
@@ -7475,7 +7571,7 @@ class="nav-label">Collections</span></a>
       <div class="form-group full"><label>Note (optional)</label><input class="input" id="fCashNote" maxlength="80" placeholder="e.g. Emergency, medicine"></div>
       <div class="form-group full" id="fCashPayRow" style="display:none;"><label style="display:flex;align-items:flex-start;gap:8px;font-weight:500;font-size:12.5px;line-height:1.5;"><input type="checkbox" id="fCashPay" style="margin-top:3px;"><span id="fCashPayTxt"></span></label></div>
     </div>
-    <p class="form-hint" style="margin-top:8px;">It is <b>deducted automatically</b> from the payslip of the pay week that includes this date. A cash advance is a one-time amount paid back in that same week. For money paid back in smaller weekly parts, use the <b>Loan Balances</b> card instead.</p>
+    <p class="form-hint" style="margin-top:8px;">It is <b>deducted automatically</b> from the payslip of the pay week that includes this date. A cash advance is a one-time amount paid back in that same week. For money paid back in smaller weekly parts, use the <b>Loan Balances</b> card instead. The note you type is kept &mdash; open <b>Advance &amp; Loan History</b> any time to read it.</p>
   `, [{ label: 'Record Cash Advance', primary: true, onClick: () => recordCashAdvance($('#fCashEmp').value, $('#fCashDate').value, +$('#fCashAmt').value, $('#fCashNote').value.trim(), !!($('#fCashPay') && $('#fCashPay').checked)) }]);
       (function wireCashPay() {   // when this person owes a loan, offer to take the deduction off that balance too
         const sel = $('#fCashEmp'), row = $('#fCashPayRow'), txt = $('#fCashPayTxt'), box = $('#fCashPay'), amt = $('#fCashAmt');
@@ -7514,7 +7610,7 @@ class="nav-label">Collections</span></a>
       try { syncLoanChain(e, true); } catch (x) { console.warn('[7 Majestic] loan chain', x); }
       savePayrollData();
       closeModal(); renderPayroll(); syncDependentViews();
-      recordActivity('CASH_ADVANCE', 'employee', empId, `${currentActor().label} recorded a ${peso(amount)} cash advance for ${e.name} on ${fmtDate(dateISO)} — deducted in ${wk.label}.` + (paid > 0 ? ` ${peso(paid)} of it also came off ${e.name}'s loan balance — now ${peso(e.caBalance)}.` : ''));
+      recordActivity('CASH_ADVANCE', 'employee', empId, `${currentActor().label} recorded a ${peso(amount)} cash advance for ${e.name} on ${fmtDate(dateISO)} — deducted in ${wk.label}.` + (paid > 0 ? ` ${peso(paid)} of it also came off ${e.name}'s loan balance — now ${peso(e.caBalance)}.` : '') + (note ? ` Note: ${note}.` : ''));
       showToast('success', `${peso(amount)} cash advance for ${e.name} will be deducted in ${wk.label}` + (paid > 0 ? ` — loan balance now ${peso(e.caBalance)}` : ''));
     }
     function confirmReleasePayroll() {
@@ -7570,7 +7666,7 @@ class="nav-label">Collections</span></a>
         <td class="tabular">${ps.rec.totalHrs.toFixed(2)}</td>
         <td class="tabular">${ps.rec.otHrs.toFixed(2)}</td>
         <td class="tabular">${peso(ps.rateHr)}</td>
-        <td class="tabular">${ps.rec.cashAdvance ? peso(ps.rec.cashAdvance) : '—'}</td>
+        <td class="tabular"${ps.rec.cashAdvance ? ` style="cursor:pointer;" onclick="openCashLoanHistory('${e.id}')" title="See the cash advance and loan history"` : ''}>${ps.rec.cashAdvance ? peso(ps.rec.cashAdvance) : '—'}${cashAdvanceNoteHTML(ps.rec)}</td>
         <td class="tabular">${ps.rec.loanPay ? peso(ps.rec.loanPay) : '—'}</td>
         ${loanBalCellHTML(e, ps)}
         <td>${ps.rec.followUp.cleared ? badge('Cleared') : `<span style="cursor:pointer;" onclick="openFollowUpModal('${e.id}')">${badge('Pending')}</span>`}</td>
@@ -7663,9 +7759,11 @@ class="nav-label">Collections</span></a>
       openModal(`Loan Balance — ${esc(e.name)}`, `
     <div class="detail-row"><span class="k">Current Balance</span><span class="v tabular" style="font-weight:700;${e.caBalance > 0 ? 'color:var(--red-light);' : ''}">${peso(e.caBalance || 0)}</span></div>
     ${e.caBalance > 0 && e.loanWeekly > 0 ? `<div class="detail-row"><span class="k">Currently deducting</span><span class="v tabular">${peso(e.loanWeekly)} / week</span></div>` : ''}
+    <button type="button" class="btn btn-ghost btn-sm" style="margin-top:10px;" onclick="openCashLoanHistory('${id}')"><i class="fa-solid fa-clock-rotate-left"></i>See history &amp; notes</button>
     <div class="form-grid" style="margin-top:14px;">
       <div class="form-group full"><label>Amount (₱)</label><input class="input" type="number" min="0" step="0.01" id="fCaAmount" placeholder="0.00"></div>
       <div class="form-group full"><label>Weekly Deduction (₱ per pay week)</label><input class="input" type="number" min="0" step="0.01" id="fCaWeekly" value="${e.loanWeekly || ''}" placeholder="e.g. 500"></div>
+      <div class="form-group full"><label>Note (optional)</label><input class="input" id="fCaNote" maxlength="80" placeholder="e.g. Hospital bill, motorcycle repair"></div>
     </div>
     <p class="form-hint" style="margin-top:8px;">Use "New Loan" to hand out a loan — it adds the Amount to the balance and saves the Weekly Deduction. The weekly amount is deducted right away from this week's payslip (if it isn't yet), and again in every new pay week (or whatever's left, if less) until the balance hits zero. Use "Record Repayment" for a manual/extra payment. The balance stays visible here and on their payslip either way.</p>
     <div style="margin-top:18px;padding-top:16px;border-top:1px dashed var(--border);">
@@ -7691,39 +7789,44 @@ class="nav-label">Collections</span></a>
       const amt = Math.max(0, +raw || 0);
       const old = e.caBalance || 0;
       const weekly = Math.max(0, +($('#fCaWeekly').value) || 0); // read now — the confirm step below replaces this modal's fields
+      const note = ($('#fCaNote') ? $('#fCaNote').value.trim() : '').slice(0, 80);
       openModal('Correct Loan Balance?', `
     <p style="font-size:13px;color:var(--text-2);line-height:1.6;">Change <b>${esc(e.name)}</b>'s loan balance from <b>${peso(old)}</b> to <b>${peso(amt)}</b>? This overwrites the balance directly and does not count as a new loan or a repayment.</p>
-  `, [{ label: 'Yes, Correct It', primary: true, onClick: () => setExactCaBalance(id, amt, old, weekly) }]);
+  `, [{ label: 'Yes, Correct It', primary: true, onClick: () => setExactCaBalance(id, amt, old, weekly, note) }]);
     }
-    function setExactCaBalance(id, amt, old, weekly) {
+    function setExactCaBalance(id, amt, old, weekly, note) {
       const e = empById(id); if (!e) return;
       e.caBalance = Math.round(amt * 100) / 100;
       e.loanWeekly = e.caBalance > 0 ? weekly : 0;
-      syncLoanToOpenWeek(e, true); savePayrollData();
+      syncLoanToOpenWeek(e, true);
+      loanLogAdd(e, { type: 'fix', amount: 0, from: payRound(old), to: payRound(e.caBalance || 0), note: note || '', balanceAfter: payRound(e.caBalance || 0), weekly: payRound(e.loanWeekly || 0) });
+      savePayrollData();
       saveRoster();
       closeModal();
       renderPayroll();
-      recordActivity('CASH_ADVANCE', 'employee', id, `${currentActor().label} corrected ${e.name}'s loan balance from ${peso(old)} to ${peso(e.caBalance)}.`);
+      recordActivity('CASH_ADVANCE', 'employee', id, `${currentActor().label} corrected ${e.name}'s loan balance from ${peso(old)} to ${peso(e.caBalance)}.` + (note ? ` Note: ${note}.` : ''));
       showToast('success', `${e.name}'s loan balance corrected to ${peso(e.caBalance)}`);
       syncDependentViews();
     }
     function adjustCaBalance(id, sign) {
       const amt = +($('#fCaAmount').value) || 0;
       const weekly = Math.max(0, +($('#fCaWeekly').value) || 0);
+      const note = ($('#fCaNote') ? $('#fCaNote').value.trim() : '').slice(0, 80);
       const e = empById(id); if (!e) return;
       if (amt <= 0 && weekly === (e.loanWeekly || 0)) { showToast('info', 'Enter an amount greater than 0'); return; }
       if (amt > 0) e.caBalance = Math.max(0, Math.round(((e.caBalance || 0) + sign * amt) * 100) / 100);
       e.loanWeekly = e.caBalance > 0 ? weekly : 0;
       const chainRes = syncLoanChain(e), wkLoan = chainRes.open, wkLater = chainRes.later;
       const wkNote = (wkLoan > 0 ? ` — this week's ${peso(wkLoan)} deduction is now on the payslip` : '') + (wkLater > 0 ? `${wkLoan > 0 ? ', and' : ' —'} ${peso(wkLater)} on the week(s) you already started after it` : '');
+      loanLogAdd(e, { type: amt > 0 ? (sign > 0 ? 'new' : 'repay') : 'weekly', amount: amt > 0 ? payRound(amt) : 0, note, balanceAfter: payRound(e.caBalance || 0), weekly: payRound(e.loanWeekly || 0) });
       savePayrollData(); saveRoster();
       closeModal();
       renderPayroll();
       if (amt > 0) {
-        recordActivity('CASH_ADVANCE', 'employee', id, `${currentActor().label} ${sign > 0 ? 'issued a new' : 'recorded a'} ${peso(amt)} loan ${sign > 0 ? 'for' : 'payment from'} ${e.name}${sign > 0 && weekly > 0 ? ` (deducting ${peso(weekly)}/week)` : ''} — balance now ${peso(e.caBalance)}.`);
+        recordActivity('CASH_ADVANCE', 'employee', id, `${currentActor().label} ${sign > 0 ? 'issued a new' : 'recorded a'} ${peso(amt)} loan ${sign > 0 ? 'for' : 'payment from'} ${e.name}${sign > 0 && weekly > 0 ? ` (deducting ${peso(weekly)}/week)` : ''} — balance now ${peso(e.caBalance)}.` + (note ? ` Note: ${note}.` : ''));
         showToast('success', `${e.name}'s loan balance ${sign > 0 ? 'increased' : 'reduced'} by ${peso(amt)} — now ${peso(e.caBalance)}${wkNote}`);
       } else {
-        recordActivity('CASH_ADVANCE', 'employee', id, `${currentActor().label} updated ${e.name}'s weekly loan deduction to ${peso(weekly)}.`);
+        recordActivity('CASH_ADVANCE', 'employee', id, `${currentActor().label} updated ${e.name}'s weekly loan deduction to ${peso(weekly)}.` + (note ? ` Note: ${note}.` : ''));
         showToast('success', `${e.name}'s weekly deduction set to ${peso(weekly)}${wkNote}`);
       }
       syncDependentViews();
