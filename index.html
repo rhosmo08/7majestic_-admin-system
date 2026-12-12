@@ -7437,6 +7437,7 @@ class="nav-label">Collections</span></a>
         }
         PAYROLL_FIX = { fixed: [], frozen: 0 };
       }
+      try { offerCaLoanRepair(); } catch (x) { console.warn('[7 Majestic] cash advance / loan clean-up', x); }
     }
     function payNewDatesChanged() {
       const s = $('#fPayStart').value; if (!s) return; const e = payWeekEndFor(s);
@@ -7471,14 +7472,14 @@ class="nav-label">Collections</span></a>
       }]);
     }
     /* ---------- Cash Advance: recorded on a date, deducted automatically in the pay week that includes that date ---------- */
-    function loanRestoreAmount(rec) { return payRound((rec.loanApplied !== undefined ? (rec.loanApplied || 0) : (rec.cashAdvance || 0)) + (rec.caApplied || 0)); }
+    function loanRestoreAmount(rec) { return loanTaken(rec); }   // what a deleted DRAFT payslip puts back on the loan: only what it took off the LOAN. A cash advance is never added to the loan.
     /* ---------- Loan balance AS OF a pay week ----------
        A pay week's "Loan Balance" is what the person owed DURING that week, i.e. BEFORE that week's own deduction comes off:
        1,000 in week 1, 800 in week 2, 600 in week 3. What is left after a week's deduction is simply the next week's number.
        Each payslip keeps its OWN saved copy (rec.loanBalanceAfter), so a week's number never changes because of a LATER week.
        An old week is never read from today's balance (e.caBalance) - that is what made every old week show the latest number.
        A week that never saved a number (made before this was kept) is worked out from the weeks and loan entries around it instead. */
-    function loanTaken(rec) {   // what this week took off the loan: the weekly installment, plus any cash advance that also paid the loan down
+    function loanTaken(rec) {   // what this week took off the loan: the weekly installment (older payslips may also carry a cash advance that an old version took off the loan - new cash advances never do)
       if (!rec) return 0;
       return payRound(((rec.loanApplied != null ? Number(rec.loanApplied) : Number(rec.loanPay)) || 0) + (Number(rec.caApplied) || 0));
     }
@@ -7522,6 +7523,49 @@ class="nav-label">Collections</span></a>
       const tip = (bal > 0 || took > 0 ? e.name + ' owed this much during this week' + (took > 0 ? ', before this week\'s ' + peso(took) + ' deduction. ' : '. ') : '')
         + (Math.abs(bal - now) > 0.004 ? e.name + ' owes ' + peso(now) + ' right now. ' : '') + 'Click to adjust balance';
       return `<td class="tabular" style="cursor:pointer;${bal > 0 ? 'color:var(--red-light);font-weight:700;' : ''}" onclick="openAdjustBalanceModal('${e.id}')" title="${esc(tip)}">${bal > 0 ? peso(bal) : '—'}</td>`;
+    }
+    /* ---------- Cash advance vs loan: clean-up of the OLD behaviour ----------
+       A cash advance and a loan are different things, so a cash advance never lowers a loan balance any more. Older versions could do that
+       (a box that was ticked for you in Edit Week, or the "also take it off the loan" box on the Cash Advance form); those payslips still carry
+       the amount in rec.caApplied. This finds them and, ONLY after the admin confirms, puts that amount back on the loan balance. */
+    function caLoanLinks() {   // [{ e, total, weeks }] - everyone who still has a cash advance that was taken off their loan
+      const out = [];
+      EMPLOYEES.forEach(e => {
+        let total = 0, weeks = 0;
+        Object.keys(PAYROLL_DATA || {}).forEach(pid => { const rec = (PAYROLL_DATA[pid] || {})[e.id], c = rec ? Number(rec.caApplied) || 0 : 0; if (c > 0) { total += c; weeks++; } });
+        if (total > 0) out.push({ e, total: payRound(total), weeks });
+      });
+      return out;
+    }
+    function fixCaLoanLinks() {
+      if (!can('payrollAdmin')) return;
+      const list = caLoanLinks();
+      list.forEach(({ e, total }) => {
+        let run = 0;   // oldest week first: from the week a cash advance came off the loan on, every later week's "balance left" was that much too low
+        Object.keys(PAYROLL_DATA).sort().forEach(pid => {
+          const rec = (PAYROLL_DATA[pid] || {})[e.id]; if (!rec) return;
+          run = payRound(run + (Number(rec.caApplied) || 0));
+          if (run > 0 && rec.loanBalanceAfter != null) rec.loanBalanceAfter = payRound(Number(rec.loanBalanceAfter) + run);
+          if (rec.caApplied) rec.caApplied = 0;
+          if (Array.isArray(rec.advances)) rec.advances.forEach(a => { if (a && a.payDown) delete a.payDown; });
+        });
+        e.caBalance = payRound((e.caBalance || 0) + total);
+        try { syncLoanChain(e, true); } catch (x) { console.warn('[7 Majestic] loan chain', x); }
+        recordActivity('CASH_ADVANCE', 'employee', e.id, `${currentActor().label} put ${peso(total)} back on ${e.name}'s loan balance — cash advances no longer count as loan payments. Loan balance is now ${peso(e.caBalance)}.`);
+      });
+      if (!list.length) { closeModal(); return; }
+      saveRoster(); savePayrollData();
+      closeModal(); renderPayroll(); syncDependentViews();
+      showToast('success', `Loan balances corrected for ${list.length} employee${list.length === 1 ? '' : 's'}`);
+    }
+    function offerCaLoanRepair() {
+      if (!can('payrollAdmin')) return;
+      const list = caLoanLinks(); if (!list.length) return;
+      const ov = document.getElementById('modalOverlay'); if (ov && ov.classList.contains('open')) return;   // another pop-up is open: this asks again next time
+      openModal('Cash advance and loan are now separate', `<p style="font-size:13px;line-height:1.6;color:var(--text-2);">A cash advance and a loan are different things, so a cash advance <b>no longer lowers anyone's loan balance</b>. Earlier, part of a cash advance was taken off the loan balance of these employees:</p>
+        <ul style="margin:10px 0 10px 18px;font-size:13px;line-height:1.8;">${list.map(x => `<li><b>${esc(x.e.name)}</b> &mdash; ${peso(x.total)} <span style="color:var(--text-3);">(loan balance ${peso(x.e.caBalance || 0)} &rarr; ${peso(payRound((x.e.caBalance || 0) + x.total))})</span></li>`).join('')}</ul>
+        <p style="font-size:13px;line-height:1.6;color:var(--text-2);">Put these amounts back on the loan balances? Payslips will then show only the real Loan Deduction. Weekly deduction amounts are not changed. <b>Cancel</b> leaves everything as it is, and this will ask again next time.</p>`,
+        [{ label: 'Put it back on the loan', primary: true, onClick: () => fixCaLoanLinks() }]);
     }
     /* ---------- Cash Advance & Loan HISTORY ----------
        The Note typed on the Cash Advance form is saved with that advance (inside the pay week it is deducted in), and the Note on the
@@ -7612,25 +7656,11 @@ class="nav-label">Collections</span></a>
       <div class="form-group"><label>Date given</label><input class="input" type="date" id="fCashDate" value="${toISODate(new Date())}"></div>
       <div class="form-group"><label>Amount (₱)</label><input class="input" type="number" min="0" step="0.01" id="fCashAmt" placeholder="0.00"></div>
       <div class="form-group full"><label>Note (optional)</label><input class="input" id="fCashNote" maxlength="80" placeholder="e.g. Emergency, medicine"></div>
-      <div class="form-group full" id="fCashPayRow" style="display:none;"><label style="display:flex;align-items:flex-start;gap:8px;font-weight:500;font-size:12.5px;line-height:1.5;"><input type="checkbox" id="fCashPay" style="margin-top:3px;"><span id="fCashPayTxt"></span></label></div>
     </div>
-    <p class="form-hint" style="margin-top:8px;">It is <b>deducted automatically</b> from the payslip of the pay week that includes this date. A cash advance is a one-time amount paid back in that same week. For money paid back in smaller weekly parts, use the <b>Loan Balances</b> card instead. The note you type is kept &mdash; open <b>Advance &amp; Loan History</b> any time to read it.</p>
-  `, [{ label: 'Record Cash Advance', primary: true, onClick: () => recordCashAdvance($('#fCashEmp').value, $('#fCashDate').value, +$('#fCashAmt').value, $('#fCashNote').value.trim(), !!($('#fCashPay') && $('#fCashPay').checked)) }]);
-      (function wireCashPay() {   // when this person owes a loan, offer to take the deduction off that balance too
-        const sel = $('#fCashEmp'), row = $('#fCashPayRow'), txt = $('#fCashPayTxt'), box = $('#fCashPay'), amt = $('#fCashAmt');
-        if (!sel || !row || !txt || !box || !amt) return;
-        const refresh = () => {
-          const e = empById(sel.value), owed = e ? payRound(e.caBalance || 0) : 0;
-          row.style.display = owed > 0 ? '' : 'none';
-          if (owed > 0) {
-            const a = Math.max(0, Number(amt.value) || 0), take = payRound(Math.min(a, owed));
-            txt.innerHTML = `This is a deduction for what <b>${esc(e.name)}</b> already owes (${peso(owed)}) &mdash; take it off their loan balance too` + (box.checked && take > 0 ? ` <span style="color:var(--text-3);">(${peso(owed)} &rarr; ${peso(owed - take)})</span>` : '');
-          } else box.checked = false;
-        };
-        sel.addEventListener('change', refresh); amt.addEventListener('input', refresh); box.addEventListener('change', refresh); refresh();
-      })();
+    <p class="form-hint" style="margin-top:8px;">It is <b>deducted automatically</b> from the payslip of the pay week that includes this date. A cash advance is a one-time amount paid back in that same week, and it is <b>separate from the loan</b> &mdash; it never changes anyone's loan balance. For money paid back in smaller weekly parts, use the <b>Loan Balances</b> card instead. The note you type is kept &mdash; open <b>Advance &amp; Loan History</b> any time to read it.</p>
+  `, [{ label: 'Record Cash Advance', primary: true, onClick: () => recordCashAdvance($('#fCashEmp').value, $('#fCashDate').value, +$('#fCashAmt').value, $('#fCashNote').value.trim()) }]);
     }
-    function recordCashAdvance(empId, dateISO, amount, note, payDown) {
+    function recordCashAdvance(empId, dateISO, amount, note) {
       const e = empById(empId);
       if (!e) { showToast('error', 'Pick an employee'); return; }
       if (!/^\d{4}-\d{2}-\d{2}$/.test(dateISO || '')) { showToast('error', 'Pick the date the cash advance was given'); return; }
@@ -7640,21 +7670,18 @@ class="nav-label">Collections</span></a>
       if (!wk) { showToast('error', 'Could not find a pay week for that date'); return; }
       if (wk.status === 'released') { showToast('error', `${wk.label} is already released. Pick a date in an open week, or edit that payslip directly.`); return; }
       const data = PAYROLL_DATA[wk.id] = PAYROLL_DATA[wk.id] || {};
+      const owedBefore = payRound(e.caBalance || 0);
       const rec = data[empId] || (data[empId] = newWeekRecord(e, prevRecFor(empId, wk.start)));
+      const weeklyAdded = payRound(owedBefore - (e.caBalance || 0));   // only when this person had no payslip yet that week: a brand-new payslip carries the usual weekly LOAN deduction (never the cash advance)
+      if (weeklyAdded > 0) saveRoster();
+      // A cash advance is its own thing: it is deducted from this payslip only and NEVER changes the loan balance.
       rec.cashAdvance = payRound((rec.cashAdvance || 0) + amount);
-      // optional: it is a deduction for something they already owe, so it also comes off their loan balance (never more than they owe)
-      const paid = payDown ? payRound(Math.min(amount, e.caBalance || 0)) : 0;
-      if (paid > 0) {
-        e.caBalance = Math.max(0, payRound((e.caBalance || 0) - paid)); if (e.caBalance <= 0) e.loanWeekly = 0;
-        rec.caApplied = payRound((rec.caApplied || 0) + paid);
-        saveRoster();
-      }
-      (rec.advances = rec.advances || []).push(Object.assign({ date: dateISO, amount: payRound(amount), note: note || '', by: currentActor().label }, paid > 0 ? { payDown: true } : {}));
+      (rec.advances = rec.advances || []).push({ date: dateISO, amount: payRound(amount), note: note || '', by: currentActor().label });
       try { syncLoanChain(e, true); } catch (x) { console.warn('[7 Majestic] loan chain', x); }
       savePayrollData();
       closeModal(); renderPayroll(); syncDependentViews();
-      recordActivity('CASH_ADVANCE', 'employee', empId, `${currentActor().label} recorded a ${peso(amount)} cash advance for ${e.name} on ${fmtDate(dateISO)} — deducted in ${wk.label}.` + (paid > 0 ? ` ${peso(paid)} of it also came off ${e.name}'s loan balance — now ${peso(e.caBalance)}.` : '') + (note ? ` Note: ${note}.` : ''));
-      showToast('success', `${peso(amount)} cash advance for ${e.name} will be deducted in ${wk.label}` + (paid > 0 ? ` — loan balance now ${peso(e.caBalance)}` : ''));
+      recordActivity('CASH_ADVANCE', 'employee', empId, `${currentActor().label} recorded a ${peso(amount)} cash advance for ${e.name} on ${fmtDate(dateISO)} — deducted in ${wk.label}.` + (note ? ` Note: ${note}.` : ''));
+      showToast('success', `${peso(amount)} cash advance for ${e.name} will be deducted in ${wk.label}` + (weeklyAdded > 0 ? ` (their usual ${peso(weeklyAdded)} weekly loan deduction was added to that new payslip too)` : ''));
     }
     function confirmReleasePayroll() {
       const p = PAY_PERIODS.find(x => x.id === CURRENT_PERIOD_ID);
@@ -8201,10 +8228,8 @@ class="nav-label">Collections</span></a>
       const e = empById(empId); const rec = (PAYROLL_DATA[CURRENT_PERIOD_ID] || {})[empId]; if (!e || !rec) return;
       const eff = payslipFor(CURRENT_PERIOD_ID, empId), loanRoom = payRound((e.caBalance || 0) + (rec.loanApplied || 0) + (rec.caApplied || 0));   // the most THIS week can take off: what is still owed before it, after the later weeks already took theirs
       const loanOwed = Math.max(loanRoom, loanBalanceFor(rec, e, CURRENT_PERIOD_ID));   // what they really owed DURING this week (for an older week that is more than loanRoom, because later weeks took some)
-      // A Cash Advance typed here also comes off the loan balance. Advances recorded with the Cash Advance button (money just handed out) are new money and stay out of that.
-      const wkP = PAY_PERIODS.find(x => x.id === CURRENT_PERIOD_ID), advGiven = payRound((rec.advances || []).reduce((s, a) => s + (a && !a.payDown ? (Number(a.amount) || 0) : 0), 0));
-      const hasLoanBox = loanRoom > 0 || (rec.caApplied || 0) > 0;
-      const caDefault = (rec.cashAdvance || 0) === 0 || (rec.caApplied || 0) > 0 || (rec.caApplied === undefined && rec.loanApplied !== undefined && !!wkP && wkP.status === 'draft' && (rec.cashAdvance || 0) - advGiven > 0.004);
+      // The Cash Advance is NOT a loan payment: it never changes the loan balance. (loanRoom still counts a cash advance that an older version took off the loan, because saving this week puts it back.)
+      const hasLoanBox = loanRoom > 0;
       const dayInputs = rec.logs.map((d, i) => `
     <tr id="fDayRow${i}" style="${d.restday ? 'background:var(--warning-bg);box-shadow:inset 3px 0 0 var(--warning);' : ''}">
       <td style="text-align:left;font-weight:600;white-space:nowrap;">${d.day}</td>
@@ -8226,10 +8251,9 @@ class="nav-label">Collections</span></a>
       <div class="form-group"><label>OT Rate / hr (₱)</label><input class="input" type="number" step="0.01" min="0" id="fWkOTRate" value="${eff.otRateHr}"></div>
       <div class="form-group full"><label style="display:flex;align-items:center;gap:8px;font-weight:500;font-size:12.5px;"><input type="checkbox" id="fWkRateDefault"> Also make these ${esc(e.name)}'s regular rates for future weeks</label>
         <p class="form-hint" style="margin-top:4px;">Leave this unchecked to change <b>only this week's payslip</b>. Other employees and other weeks are never touched.</p></div>
-      <div class="form-group"><label>Cash Advance (₱) <span style="font-weight:400;color:var(--text-3);">— deducted from this payslip</span></label><input class="input" type="number" min="0" step="0.01" id="fWkCA" value="${rec.cashAdvance || 0}"></div>
+      <div class="form-group"><label>Cash Advance (₱) <span style="font-weight:400;color:var(--text-3);">— deducted from this payslip; separate from the loan</span></label><input class="input" type="number" min="0" step="0.01" id="fWkCA" value="${rec.cashAdvance || 0}"></div>
       <div class="form-group"><label>Loan Deduction (₱) <span style="font-weight:400;color:var(--text-3);">— this week only${loanOwed > 0 ? '; owed ' + peso(loanOwed) : ''}</span></label><input class="input" type="number" min="0" step="0.01" id="fWkLoan" value="${rec.loanPay || 0}"></div>
       <div class="form-group full" id="fWkLoanBox"${hasLoanBox ? '' : ' style="display:none;"'}>
-        <label style="display:flex;align-items:flex-start;gap:8px;font-weight:500;font-size:12.5px;line-height:1.5;"><input type="checkbox" id="fWkCaApply" style="margin-top:3px;"${caDefault ? ' checked' : ''}><span>Take the <b>Cash Advance</b> off ${esc(e.name)}'s loan balance too</span></label>
         <label style="display:flex;align-items:flex-start;gap:8px;font-weight:500;font-size:12.5px;line-height:1.5;"><input type="checkbox" id="fWkSetWeekly" style="margin-top:3px;"><span id="fWkSetWeeklyTxt">Keep deducting this every week until it is paid off</span></label>
         <div id="fWkLoanCalc" class="form-hint" style="color:var(--text-2);line-height:1.55;"></div>
       </div>
@@ -8258,21 +8282,19 @@ class="nav-label">Collections</span></a>
           if (Math.abs(otRate - eff.otRateHr) > 0.0001) rec.otRateHr = otRate;
           if ($('#fWkRateDefault').checked) { e.rateHr = rate; e.otRateHr = otRate; saveRoster(); }
           rec.cashAdvance = payRound(ca); rec.savings = payRound(sav); rec.others = payRound(others); rec.othersNote = $('#fWkOthersNote').value.trim().slice(0, 60);
-          // loan installment + cash advance for this week: the balance follows whatever amounts you actually deduct (both come off the same balance)
+          // Only the LOAN DEDUCTION comes off the loan balance. The Cash Advance is a different thing: it comes off this payslip and never touches the loan.
+          // (caWas = a part of a cash advance that an older version had taken off the loan; saving this week puts it back on the loan.)
           const applied = rec.loanApplied || 0, caWas = rec.caApplied || 0, room = payRound((e.caBalance || 0) + applied + caWas), loan = payRound(Math.min(wantLoan, room));
           if (wantLoan > room + 0.004) showToast('info', `${e.name} only owes ${peso(room)} on the loan, so the deduction was set to ${peso(loan)}`);
-          // ticking a box that was NOT pre-ticked means "this whole cash advance pays down the loan" (even money recorded with the Cash Advance button)
-          const caBox = $('#fWkCaApply'), explicit = !!(caBox && caBox.checked && !caDefault);
-          const caNew = (caBox && caBox.checked) ? payRound(Math.min(Math.max(0, rec.cashAdvance - (explicit ? 0 : advGiven)), Math.max(0, room - loan))) : 0;
-          if (explicit && caNew > 0 && Array.isArray(rec.advances)) rec.advances.forEach(a => { if (a) a.payDown = true; });
-          const change = payRound((loan - applied) + (caNew - caWas));   // + comes off the balance, - goes back on it
+          if (Array.isArray(rec.advances)) rec.advances.forEach(a => { if (a && a.payDown) delete a.payDown; });
+          const change = payRound((loan - applied) - caWas);   // + comes off the balance, - goes back on it
           if (Math.abs(change) > 0.004) { e.caBalance = Math.max(0, payRound((e.caBalance || 0) - change)); if (e.caBalance <= 0) e.loanWeekly = 0; saveRoster(); }
           if (rec.loanBalanceAfter != null) rec.loanBalanceAfter = Math.max(0, payRound(rec.loanBalanceAfter - change));
-          rec.loanPay = loan; rec.loanApplied = loan; rec.caApplied = caNew; rec.loanSkip = loan <= 0 && room > 0 && (e.loanWeekly || 0) > 0;
+          rec.loanPay = loan; rec.loanApplied = loan; rec.caApplied = 0; rec.loanSkip = loan <= 0 && room > 0 && (e.loanWeekly || 0) > 0;
           const setW = $('#fWkSetWeekly'), makeWeekly = !!(setW && setW.checked && loan > 0 && (e.caBalance || 0) > 0);
           if (makeWeekly) { e.loanWeekly = loan; saveRoster(); }
           let chainRes = { open: 0, later: 0 }; try { chainRes = syncLoanChain(e, !makeWeekly); } catch (x) { console.warn('[7 Majestic] loan chain', x); }
-          if (Math.abs(caNew - caWas) > 0.004) recordActivity('CASH_ADVANCE', 'employee', empId, `${currentActor().label} ${caNew > caWas ? 'took' : 'put back'} ${peso(Math.abs(caNew - caWas))} ${caNew > caWas ? 'off' : 'on'} ${e.name}'s loan balance through this week's cash advance — now ${peso(e.caBalance)}.`);
+          if (caWas > 0.004) recordActivity('CASH_ADVANCE', 'employee', empId, `${currentActor().label} saved ${e.name}'s week — ${peso(caWas)} that an older version had taken off the loan balance through the cash advance was put back; the loan balance is now ${peso(e.caBalance)}.`);
           const note = $('#fWkFollow').value.trim();
           rec.followUp = { note, cleared: (rec.cashAdvance === 0 && !rec.loanPay && !note) ? true : rec.followUp.cleared };
           savePayrollData(); closeModal(); renderPayroll(); syncDependentViews();
@@ -8300,26 +8322,23 @@ class="nav-label">Collections</span></a>
         grid.addEventListener('input', ev => { const id = (ev.target && ev.target.id) || ''; if (id === 'fWkTotal' || id === 'fWkOT') { manual = true; refresh(); } });
         refresh();
       })();
-      (function wireLoanPlan() {   // shows, as you type, what this week does to the loan balance
-        const ca = $('#fWkCA'), ln = $('#fWkLoan'), apply = $('#fWkCaApply'), setW = $('#fWkSetWeekly'), setTxt = $('#fWkSetWeeklyTxt'), out = $('#fWkLoanCalc');
-        if (!ca || !ln || !apply || !setW || !out) return;
+      (function wireLoanPlan() {   // shows, as you type, what this week does to the loan balance - only the Loan Deduction counts, the Cash Advance is separate
+        const ln = $('#fWkLoan'), setW = $('#fWkSetWeekly'), setTxt = $('#fWkSetWeeklyTxt'), out = $('#fWkLoanCalc');
+        if (!ln || !setW || !out) return;
         function refresh() {
-          const wantLoan = Math.max(0, Number(ln.value) || 0), cash = Math.max(0, Number(ca.value) || 0);
-          const explicit = apply.checked && !caDefault, newMoney = explicit ? 0 : advGiven;   // same rule as Save
-          const loan = payRound(Math.min(wantLoan, loanRoom)), caTake = apply.checked ? payRound(Math.min(Math.max(0, cash - newMoney), Math.max(0, loanRoom - loan))) : 0;
-          const after = payRound(Math.max(0, loanRoom - loan - caTake)), afterWk = payRound(Math.max(0, loanOwed - loan - caTake)), plan = e.loanWeekly || 0, parts = [];
-          if (loan > 0) parts.push('Loan Deduction ' + peso(loan));
-          if (caTake > 0) parts.push('Cash Advance ' + peso(caTake));
+          const wantLoan = Math.max(0, Number(ln.value) || 0);
+          const loan = payRound(Math.min(wantLoan, loanRoom));
+          const after = payRound(Math.max(0, loanRoom - loan)), afterWk = payRound(Math.max(0, loanOwed - loan)), plan = e.loanWeekly || 0;
           out.innerHTML = '<i class="fa-solid fa-circle-info"></i> ' + esc(e.name) + ' owed <b>' + peso(loanOwed) + '</b> before this week' +
-            (parts.length ? ' &rarr; <b>' + peso(afterWk) + '</b> after this week (' + parts.join(' + ') + ' taken off).' : ' &mdash; nothing is taken off the loan balance this week.') +
+            (loan > 0 ? ' &rarr; <b>' + peso(afterWk) + '</b> after this week (Loan Deduction ' + peso(loan) + ' taken off).' : ' &mdash; nothing is taken off the loan balance this week.') +
             (wantLoan > loanRoom + 0.004 ? (loanOwed > loanRoom + 0.004 ? ' Later weeks already took ' + peso(loanOwed - loanRoom) + ' off this loan, so this week can take at most ' + peso(loanRoom) + '.' : ' The Loan Deduction can not be more than what is owed.') : '') +
-            (apply.checked && newMoney > 0 && cash > 0 ? ' ' + peso(Math.min(newMoney, cash)) + ' of the Cash Advance is new money recorded with the Cash Advance button, so it is not counted.' : '');
+            ' The Cash Advance is separate &mdash; it does not change the loan.';
           // "every week" only makes sense when something is being deducted, something is still owed after it, and the weekly amount is not already that
           const showWeekly = loan > 0 && after > 0 && Math.abs(plan - loan) > 0.004;
           setW.parentElement.style.display = showWeekly ? 'flex' : 'none'; if (!showWeekly) setW.checked = false;
           if (setTxt) setTxt.innerHTML = 'Make <b>' + peso(loan) + '</b> the weekly deduction from now on <span style="color:var(--text-3);">(' + (plan > 0 ? 'now ' + peso(plan) + ' / week' : 'none is set, so nothing comes off next week') + ')</span>';
         }
-        [ca, ln].forEach(el => el.addEventListener('input', refresh)); apply.addEventListener('change', refresh); setW.addEventListener('change', refresh); refresh();
+        ln.addEventListener('input', refresh); setW.addEventListener('change', refresh); refresh();
       })();
     }
 
