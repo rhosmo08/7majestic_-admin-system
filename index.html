@@ -7558,14 +7558,35 @@ class="nav-label">Collections</span></a>
       closeModal(); renderPayroll(); syncDependentViews();
       showToast('success', `Loan balances corrected for ${list.length} employee${list.length === 1 ? '' : 's'}`);
     }
+    /* This notice is shown ONE time only. The moment it has really been shown, that is remembered - on this device straight away, and in the
+       shared settings (Supabase) so other phones, computers and administrators do not get it again either. After that, closing it (X, Cancel
+       or tapping outside it) means it does not come back at the next log in. No loan balance is ever changed unless the administrator
+       presses "Put it back on the loan". */
+    const CA_LOAN_NOTICE_KEY = 'settings:caLoanNotice';
+    function caLoanNoticeSeenHere() { const g = prefGet(CA_LOAN_NOTICE_KEY); return !!(g && g.value); }
+    function rememberCaLoanNoticeShown() {
+      prefSet(CA_LOAN_NOTICE_KEY, '1');   // this device: saved immediately
+      try { storageSet(CA_LOAN_NOTICE_KEY, JSON.stringify({ shown: true, at: new Date().toISOString() }), true); } catch (x) { }   // all devices: saved in the shared settings
+    }
     function offerCaLoanRepair() {
       if (!can('payrollAdmin')) return;
+      if (!caLoanLinks().length) return;
+      if (caLoanNoticeSeenHere()) return;   // already shown on this device: never ask again
+      // not shown on this device yet: has another device or administrator already seen it? (the shared copy)
+      storageGet(CA_LOAN_NOTICE_KEY, true).then(got => {
+        if (got && got.value) { prefSet(CA_LOAN_NOTICE_KEY, '1'); return; }   // yes: remember that here too and stay quiet
+        showCaLoanRepairNotice();
+      }).catch(x => console.warn('[7 Majestic] cash advance / loan clean-up', x));
+    }
+    function showCaLoanRepairNotice() {
+      if (typeof SESSION === 'undefined' || !SESSION || CURRENT_ROLE !== 'Administrator' || !can('payrollAdmin')) return;   // logged out (or someone else logged in) while the shared copy was being checked
       const list = caLoanLinks(); if (!list.length) return;
-      const ov = document.getElementById('modalOverlay'); if (ov && ov.classList.contains('open')) return;   // another pop-up is open: this asks again next time
+      const ov = document.getElementById('modalOverlay'); if (ov && ov.classList.contains('open')) return;   // another pop-up is open: it has not been shown, so it is not used up - it comes at the next log in
       openModal('Cash advance and loan are now separate', `<p style="font-size:13px;line-height:1.6;color:var(--text-2);">A cash advance and a loan are different things, so a cash advance <b>no longer lowers anyone's loan balance</b>. Earlier, part of a cash advance was taken off the loan balance of these employees:</p>
         <ul style="margin:10px 0 10px 18px;font-size:13px;line-height:1.8;">${list.map(x => `<li><b>${esc(x.e.name)}</b> &mdash; ${peso(x.total)} <span style="color:var(--text-3);">(loan balance ${peso(x.e.caBalance || 0)} &rarr; ${peso(payRound((x.e.caBalance || 0) + x.total))})</span></li>`).join('')}</ul>
-        <p style="font-size:13px;line-height:1.6;color:var(--text-2);">Put these amounts back on the loan balances? Payslips will then show only the real Loan Deduction. Weekly deduction amounts are not changed. <b>Cancel</b> leaves everything as it is, and this will ask again next time.</p>`,
+        <p style="font-size:13px;line-height:1.6;color:var(--text-2);">Put these amounts back on the loan balances? Payslips will then show only the real Loan Deduction. Weekly deduction amounts are not changed. <b>Cancel</b> (or the X) leaves everything as it is, and this message will not show again.</p>`,
         [{ label: 'Put it back on the loan', primary: true, onClick: () => fixCaLoanLinks() }]);
+      rememberCaLoanNoticeShown();   // it has now been shown: it will not be shown again
     }
     /* ---------- Cash Advance & Loan HISTORY ----------
        The Note typed on the Cash Advance form is saved with that advance (inside the pay week it is deducted in), and the Note on the
