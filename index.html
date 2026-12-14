@@ -3021,6 +3021,11 @@
     .ag-count { flex: none; font-size: 12px; font-weight: 600; color: var(--text-2); white-space: nowrap; }
     .ag-body { padding: 2px 14px 10px; border-top: 1px solid var(--border); }
     .ag-body[hidden] { display: none; }
+    .ag-row { display: flex; align-items: stretch; }
+    .ag-row .ag-head { flex: 1 1 auto; width: auto; min-width: 0; }
+    .ag-trash { flex: none; width: 44px; display: inline-flex; align-items: center; justify-content: center; background: transparent; color: var(--red-light); border: 0; border-left: 1px solid var(--border); font-size: 14px; cursor: pointer; }
+    .ag-trash:hover { background: var(--glass-bg-hover); }
+    .ag-trash:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
     .ag-team.free .ag-count { color: var(--success); }
     .ag-empty { margin: 10px 0 4px; font-size: 13px; color: var(--text-3); }
     .ag-add { width: 100%; justify-content: center; margin-top: 4px; }
@@ -3656,6 +3661,7 @@
     .ag-dots i { width: 7px; height: 7px; }
     .ag-count { font-size: 11.5px; }
     .ag-body { padding: 2px 10px 8px; }
+    .ag-trash { width: 40px; font-size: 13px; }
     .ag-empty { margin: 8px 0 2px; font-size: 12px; }
     .ag-actions { gap: 6px; margin-top: 8px; }
     .ag-actions .btn { min-height: 28px; padding: 3px 10px; font-size: 11.5px; gap: 5px; }
@@ -6097,7 +6103,7 @@ class="nav-label">Collections</span></a>
     const PERM_ACTIONS = [
       { group: 'Jobs & teams', key: 'jobUpdate', label: 'Update jobs', desc: 'Mark Arrived, Start, Complete or Cancel a job and add notes (Technicians: their own jobs only)', def: 1 },
       { group: 'Jobs & teams', key: 'jobManage', label: 'Create, edit, reschedule & delete jobs', desc: 'Add Job, Edit, Reschedule, Change Team, Delete, and Book Again', def: 0 },
-      { group: 'Jobs & teams', key: 'teamManage', label: 'Manage teams', desc: 'Create, rename and reassign teams on the Schedule page', def: 0 },
+      { group: 'Jobs & teams', key: 'teamManage', label: 'Manage teams', desc: 'Create, rename, reassign and delete teams on the Schedule page', def: 0 },
       { group: 'People & customers', key: 'empManage', label: 'Add, edit & delete employees', desc: 'New Employee, Edit and Delete on the Employees page', def: 0 },
       { group: 'People & customers', key: 'rates', label: 'See pay rates & loan balances', desc: 'Hourly rate, overtime rate, loan balance and weekly pay on the Employees page', def: 0 },
       { group: 'People & customers', key: 'custManage', label: 'Add, edit & delete customers', desc: 'New Customer, Edit and Delete on the Customers page', def: 0 },
@@ -8677,14 +8683,18 @@ class="nav-label">Collections</span></a>
       const addBtn = (teamId && can('jobManage')) ? `<button type="button" class="btn btn-primary btn-sm ag-addsched" onclick="addScheduleForTeam('${teamId}','${AGENDA_DAY}')"><i class="fa-solid fa-plus"></i> Add schedule</button>` : '';
       const reassignBtn = (teamId && can('teamManage')) ? `<button type="button" class="btn btn-ghost btn-sm ag-link" onclick="openTeamAssignModal('${teamId}','${AGENDA_DAY}')"><i class="fa-solid fa-pen"></i> Reassign partners</button>` : '';
       const fullLink = teamId ? `<button type="button" class="btn btn-ghost btn-sm ag-link" onclick="openTeamScheduleFromCalendar('${AGENDA_DAY}')"><i class="fa-solid fa-people-group"></i> Open full team schedule</button>` : '';
+      const deleteBtn = (teamId && can('teamManage')) ? `<button type="button" class="btn btn-ghost btn-sm ag-link ag-del" style="color:var(--red-light);" onclick="removeTeam('${teamId}','${AGENDA_DAY}')"><i class="fa-solid fa-trash"></i> Delete team</button>` : '';
+      const trashBtn = (teamId && can('teamManage')) ? `<button type="button" class="ag-trash" onclick="removeTeam('${teamId}','${AGENDA_DAY}')" title="Delete team" aria-label="Delete team"><i class="fa-solid fa-trash" aria-hidden="true"></i></button>` : '';
       return `<div class="ag-team${warn ? ' warn' : ''}${nLive ? '' : ' free'}">
+        <div class="ag-row">
         <button type="button" class="ag-head" data-agkey="${key}" aria-expanded="${open}" aria-controls="agbody_${key}" onclick="agendaToggle('${key}')">
           <i class="fa-solid fa-chevron-down ag-chev" aria-hidden="true"></i>
           <span class="ag-name">${warn ? '<i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> ' : ''}${(teamId && teamById(teamId)) ? teamChipsHTML(teamById(teamId), AGENDA_DAY) : esc(label)}</span>
           <span class="ag-dots" aria-hidden="true">${dots}</span>
           <span class="ag-count">${countTxt}</span>
-        </button>
-        <div class="ag-body" id="agbody_${key}" ${open ? '' : 'hidden'}>${bodyInner}<div class="ag-actions">${addBtn}${reassignBtn}${fullLink}</div></div>
+        </button>${trashBtn}
+        </div>
+        <div class="ag-body" id="agbody_${key}" ${open ? '' : 'hidden'}>${bodyInner}<div class="ag-actions">${addBtn}${reassignBtn}${fullLink}${deleteBtn}</div></div>
       </div>`;
     }
     // Teams shown in the day panel: admins see every team (Team 1, Team 2, ...);
@@ -9310,7 +9320,7 @@ class="nav-label">Collections</span></a>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           ${hasConflict ? `<span class="badge badge-danger"><i class="fa-solid fa-triangle-exclamation"></i> Same-time conflict</span>` : ''}
-          ${!can('teamManage') ? '' : `<button class="btn btn-ghost btn-sm" onclick="openTeamAssignModal('${team.id}','${dateIso}')"><i class="fa-solid fa-pen"></i> Reassign</button>`}
+          ${!can('teamManage') ? '' : `<button class="btn btn-ghost btn-sm" onclick="openTeamAssignModal('${team.id}','${dateIso}')"><i class="fa-solid fa-pen"></i> Reassign</button><button class="btn btn-ghost btn-sm" style="color:var(--red-light);" onclick="removeTeam('${team.id}','${dateIso}')" title="Delete this team"><i class="fa-solid fa-trash"></i> Delete team</button>`}
         </div>
       </div>
       ${rows}
@@ -9500,7 +9510,7 @@ class="nav-label">Collections</span></a>
     <div style="margin-bottom:16px;padding-bottom:16px;border-bottom:1px solid var(--border);">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
         <div style="min-width:0;">${teamChipsHTML(t)}</div>
-        <button class="btn btn-ghost btn-sm btn-icon" style="color:var(--red-light);" onclick="removeTeam('${t.id}')" title="Remove team"><i class="fa-solid fa-trash"></i></button>
+        <button class="btn btn-ghost btn-sm" style="color:var(--red-light);" onclick="removeTeam('${t.id}','manage')" title="Delete team"><i class="fa-solid fa-trash"></i> Delete team</button>
       </div>
       <div class="form-group" style="margin:0;"><label>Who is on this team?</label>${teamTechMultiSelect('teamTechs_' + t.id, t.techIds || [], `updateTeamTechs('${t.id}','teamTechs_${t.id}')`)}<p class="form-hint" style="margin-top:6px;">Click as many technicians as are on this team. The team is named after them, so there is no Team 1 / Team 2 — change this any time.</p></div>
     </div>`).join('');
@@ -9550,17 +9560,32 @@ class="nav-label">Collections</span></a>
         notifyTechs([id], { type: 'TEAM_CHANGED', title: 'You were removed from a team', message: `You are no longer on the team${onDay} with ${nm || 'the others'}.${tail}`, entityType: 'team', entityId: t.id, actionPage: 'schedule' });
       });
     }
-    function removeTeam(id) {
+    // Deletes a team from EVERY day (not just the one on screen). `from` is 'manage' when it is called from the
+    // Manage Teams window (which is then re-opened), or the date being viewed (used only to name the team the way
+    // the person sees it). Jobs are never deleted: they keep their technicians and appear under "Not yet assigned
+    // to a team" so they can be given a new team; finished/cancelled jobs keep their records.
+    function removeTeam(id, from) {
       const t = teamById(id); if (!t) return;
-      confirmAction(`Remove ${t.name}? Jobs already scheduled to it will move to "Not yet assigned to a team" so nothing gets lost.`, () => {
+      const iso = /^\d{4}-\d{2}-\d{2}$/.test(String(from || '')) ? from : null;
+      const label = teamRoster(t, iso).length ? teamNamesOf(t, iso) : 'this team (no technicians assigned)';
+      const mine = EVENTS.filter(e => e.teamId === id);
+      const open = mine.filter(e => e.type !== 'Completed' && e.type !== 'Cancelled').length, done = mine.length - open;
+      const plural = n => `${n} job${n === 1 ? '' : 's'}`;
+      const msg = `Delete ${label}? The team is removed from every day, not just this one.`
+        + (!mine.length ? ' It has no jobs, so nothing else changes.' : '')
+        + (open ? ` ${plural(open)} still scheduled on this team will NOT be deleted — they move to "Not yet assigned to a team" so you can give them a new team.` : '')
+        + (done ? ` ${plural(done)} already finished or cancelled keep their records.` : '');
+      confirmAction(msg, () => {
         TEAMS = TEAMS.filter(x => x.id !== id);
         saveTeams();
-        recordActivity('TEAM_ROSTER_CHANGED', 'team', id, `${currentActor().label} removed ${t.name}.`);
+        recordActivity('TEAM_ROSTER_CHANGED', 'team', id, `${currentActor().label} deleted the team ${label}.${open ? ' ' + plural(open) + ' moved to "Not yet assigned to a team".' : ''}`);
+        const keep = AGENDA_LAST.iso;
         renderTechSchedule();
-        openManageTeamsModal();
+        if (from === 'manage') openManageTeamsModal();
         syncDependentViews();
-        showToast('info', t.name + ' removed');
-      }, 'Remove Team');
+        AGENDA_LAST = { iso: keep }; refreshAgendaKeepDay();
+        showToast('info', 'Team deleted' + (open ? ' — ' + plural(open) + ' now need a team' : ''));
+      }, 'Delete Team');
     }
     function renameTeam(id, name) {
       const t = teamById(id); if (!t) return;
