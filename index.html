@@ -9524,12 +9524,12 @@ class="nav-label">Collections</span></a>
       renderTechSchedule();
       showToast('success', 'Team added — now pick its technicians');
     }
-    // Diffs a team's roster and notifies anyone newly added/removed — this is
-    // membership only. It never touches EVENTS: jobs already on the calendar
-    // keep whatever technicians they were assigned at the time, exactly as
-    // before, so an existing schedule can never be silently corrupted by a
-    // later roster change.
-    function notifyTeamRosterChange(t, beforeIds, iso) {
+    // Diffs a team's roster and notifies anyone newly added/removed. This is
+    // membership only and never touches EVENTS itself. Changing the DEFAULT
+    // roster (Manage Teams) leaves existing jobs alone on purpose; changing the
+    // partners for ONE date (Reassign partners) is followed by
+    // syncTeamJobsToRoster below, whose result is passed in as `sync`.
+    function notifyTeamRosterChange(t, beforeIds, iso, sync) {
       const now = teamRoster(t, iso);
       const added = now.filter(x => !beforeIds.includes(x));
       const removed = beforeIds.filter(x => !now.includes(x));
@@ -9539,8 +9539,16 @@ class="nav-label">Collections</span></a>
       const addedNames = added.map(x => empById(x)?.name).filter(Boolean).join(', ');
       const removedNames = removed.map(x => empById(x)?.name).filter(Boolean).join(', ');
       recordActivity('TEAM_ROSTER_CHANGED', 'team', t.id, `${actor.label} updated the partners${onDay}: ${nm}.${addedNames ? ' Added: ' + addedNames + '.' : ''}${removedNames ? ' Removed: ' + removedNames + '.' : ''}`);
-      notifyTechs(techsExcludingActor(added), { type: 'TEAM_CHANGED', title: 'You were added to a team', message: `Your team${onDay} is now: ${nm}.`, entityType: 'team', entityId: t.id, actionPage: 'schedule' });
-      notifyTechs(techsExcludingActor(removed), { type: 'TEAM_CHANGED', title: 'You were removed from a team', message: `You are no longer on the team${onDay} with ${nm || 'the others'}. Jobs already scheduled to you are unaffected.`, entityType: 'team', entityId: t.id, actionPage: 'schedule' });
+      const jobsWord = n => `${n} job${n === 1 ? '' : 's'}`;
+      techsExcludingActor(added).forEach(id => {
+        const g = sync && sync.gained[id];
+        notifyTechs([id], { type: 'TEAM_CHANGED', title: 'You were added to a team', message: `Your team${onDay} is now: ${nm}.${g ? ' ' + jobsWord(g) + ' on that day ' + (g === 1 ? 'is' : 'are') + ' now on your schedule.' : ''}`, entityType: 'team', entityId: t.id, actionPage: 'schedule' });
+      });
+      techsExcludingActor(removed).forEach(id => {
+        const l = sync && sync.lost[id];
+        const tail = sync ? (l ? ` You were taken off ${jobsWord(l)} that day.` : '') : ' Jobs already scheduled to you are unaffected.';
+        notifyTechs([id], { type: 'TEAM_CHANGED', title: 'You were removed from a team', message: `You are no longer on the team${onDay} with ${nm || 'the others'}.${tail}`, entityType: 'team', entityId: t.id, actionPage: 'schedule' });
+      });
     }
     function removeTeam(id) {
       const t = teamById(id); if (!t) return;
@@ -9579,12 +9587,45 @@ class="nav-label">Collections</span></a>
       renderTechSchedule();
       syncDependentViews();
     }
+    // Keeps the JOBS of a team in step with its partners for ONE date.
+    // A job keeps its own copy of who is on it (e.techs) and technicians only see jobs that name them, so when
+    // the partners change for a day the jobs on that day must follow — otherwise a new partner cannot see them
+    // and a removed partner still can. Only that team's open jobs on that date are touched (never Completed or
+    // Cancelled, so history and payroll stay as they were). A removed partner is taken off; a new partner is
+    // added only to jobs the whole previous team was on, so a teammate's solo job or a job with borrowed hands
+    // is never handed to somebody by accident. Returns counts so the caller can notify and report.
+    function syncTeamJobsToRoster(t, iso, beforeIds, nowIds) {
+      const out = { jobs: 0, emptied: 0, gained: {}, lost: {} };
+      if (!t || !iso) return out;
+      const added = nowIds.filter(x => !beforeIds.includes(x));
+      const removed = beforeIds.filter(x => !nowIds.includes(x));
+      if (!added.length && !removed.length) return out;
+      const actor = currentActor(), stamp = new Date().toISOString();
+      EVENTS.forEach(e => {
+        if (e.teamId !== t.id || e.date !== iso || e.type === 'Completed' || e.type === 'Cancelled') return;
+        const cur = eventTechs(e);
+        const teamWide = beforeIds.length ? beforeIds.every(id => cur.includes(id)) : (cur.length === 0 && e.type !== 'Pending');
+        const next = cur.filter(id => !removed.includes(id));
+        if (teamWide) added.forEach(id => { if (!next.includes(id)) next.push(id); });
+        const gain = next.filter(id => !cur.includes(id)), lose = cur.filter(id => !next.includes(id));
+        if (!gain.length && !lose.length) return;
+        e.techs = next; delete e.tech;
+        e.updatedAt = stamp; e.updatedBy = actor.label;
+        out.jobs++; if (!next.length) out.emptied++;
+        gain.forEach(id => { out.gained[id] = (out.gained[id] || 0) + 1; });
+        lose.forEach(id => { out.lost[id] = (out.lost[id] || 0) + 1; });
+        const c = custById(e.customerId), who = next.map(id => empById(id)?.name).filter(Boolean).join(', ');
+        recordActivity('TEAM_CHANGED', 'job', e.id, `${actor.label} changed the partners on ${fmtDate(iso)}, so ${c ? c.name : 'the job'} — ${e.note || 'Service job'} is now with ${who || 'nobody yet'}.`);
+      });
+      if (out.jobs) saveEvents();
+      return out;
+    }
     // Changes the partners for ONE date only (the date it was opened from: Team Schedule day or Calendar day).
     function openTeamAssignModal(teamId, iso) {
       const t = teamById(teamId); if (!t) return;
       if (!iso) { const sd = $('#scheduleDate'); iso = (sd && sd.value) || AGENDA_DAY || toISODate(TODAY); }
       openModal(`Reassign partners — ${esc(fmtDate(iso))}`, `
-    <p style="font-size:13px;color:var(--text-2);margin-bottom:14px;line-height:1.6;">Who is on ${esc(teamNamesOf(t, iso))} on <b>${esc(fmtDate(iso))}</b>? This changes <b>only this date</b>. Other days keep their own partners, and jobs already scheduled on other days are not touched.</p>
+    <p style="font-size:13px;color:var(--text-2);margin-bottom:14px;line-height:1.6;">Who is on ${esc(teamNamesOf(t, iso))} on <b>${esc(fmtDate(iso))}</b>? This changes <b>only this date</b>. The jobs this team already has on this date follow the new partners (finished and cancelled jobs are left alone). Other days keep their own partners and are not touched.</p>
     <div class="form-group full">${teamTechMultiSelect('fTeamTechs', teamRoster(t, iso))}</div>
   `, [{
         label: 'Save', primary: true, onClick: () => {
@@ -9592,12 +9633,13 @@ class="nav-label">Collections</span></a>
           if (!t.days) t.days = {};
           t.days[iso] = selectedTechs('fTeamTechs');
           saveTeams();
+          const sync = syncTeamJobsToRoster(t, iso, before, t.days[iso]);
           closeModal();
-          notifyTeamRosterChange(t, before, iso);
+          notifyTeamRosterChange(t, before, iso, sync);
           const keep = AGENDA_LAST.iso;
           syncDependentViews();
           if (keep) { AGENDA_LAST = { iso: keep }; refreshAgendaKeepDay('t_' + t.id); }
-          showToast('success', 'Partners updated for ' + fmtDate(iso) + ' only');
+          showToast(sync.emptied ? 'info' : 'success', 'Partners updated for ' + fmtDate(iso) + ' only' + (sync.jobs ? ' — ' + sync.jobs + ' job' + (sync.jobs === 1 ? '' : 's') + ' updated' : '') + (sync.emptied ? '. ' + sync.emptied + ' now ' + (sync.emptied === 1 ? 'has' : 'have') + ' nobody assigned — pick who takes ' + (sync.emptied === 1 ? 'it' : 'them') + '.' : ''));
         }
       }]);
     }
