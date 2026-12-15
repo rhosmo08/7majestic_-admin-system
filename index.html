@@ -7415,6 +7415,16 @@ class="nav-label">Collections</span></a>
     function ensureCurrentPayWeek(select) {
       if (!can('payrollAdmin') || typeof SESSION === 'undefined' || !SESSION) return false;
       const today = toISODate(new Date()); let cur = PAY_PERIODS.find(p => p.start <= today && today <= p.end), created = false;
+      if (!cur) {   // create skipped weeks first, so their loan deductions are not lost
+        const last = PAY_PERIODS.map(p => p.start).filter(x => x < today).sort().pop();
+        const d = last ? new Date(last + 'T00:00:00') : null;
+        for (let i = 0; d && i < 12; i++) {
+          d.setDate(d.getDate() + 7);
+          const s = payWeekStartFor(toISODate(d));
+          if (s >= payWeekStartFor(today)) break;
+          createPayWeek(s, payWeekEndFor(s));
+        }
+      }
       if (!cur) { const start = payWeekStartFor(today), res = createPayWeek(start, payWeekEndFor(start)); if (res) { cur = res.period; created = true; recordActivity('PAYROLL_DRAFT', 'payroll', cur.id, `Pay week ${cur.label} was started automatically.`); } }
       if (select && cur) CURRENT_PERIOD_ID = cur.id;
       return created;
@@ -7525,8 +7535,8 @@ class="nav-label">Collections</span></a>
       return row ? row.after : payRound((e && e.caBalance) || 0);
     }
     function loanBalCellHTML(e, ps) {   // the "Loan Balance" cell of the payroll table
-      const bal = loanBalanceFor(ps.rec, e, ps.period && ps.period.id), now = payRound(e.caBalance || 0), took = loanTaken(ps.rec);
-      const tip = (bal > 0 || took > 0 ? e.name + ' owed this much during this week' + (took > 0 ? ', before this week\'s ' + peso(took) + ' deduction. ' : '. ') : '')
+      const bal = loanBalanceAfterFor(ps.rec, e, ps.period && ps.period.id), now = payRound(e.caBalance || 0), took = loanTaken(ps.rec);
+      const tip = (bal > 0 || took > 0 ? e.name + ' still owed this much after this week' + (took > 0 ? '\'s ' + peso(took) + ' deduction. ' : '. ') : '')
         + (Math.abs(bal - now) > 0.004 ? e.name + ' owes ' + peso(now) + ' right now. ' : '') + 'Click to adjust balance';
       return `<td class="tabular" style="cursor:pointer;${bal > 0 ? 'color:var(--red-light);font-weight:700;' : ''}" onclick="openAdjustBalanceModal('${e.id}')" title="${esc(tip)}">${bal > 0 ? peso(bal) : '—'}</td>`;
     }
@@ -7860,7 +7870,8 @@ class="nav-label">Collections</span></a>
     <div class="form-grid" style="margin-top:14px;">
       <div class="form-group full"><label>Amount (₱)</label><input class="input" type="number" min="0" step="0.01" id="fCaAmount" placeholder="0.00"></div>
       <div class="form-group full"><label>Weekly Deduction (₱ per pay week)</label><input class="input" type="number" min="0" step="0.01" id="fCaWeekly" value="${e.loanWeekly || ''}" placeholder="e.g. 500"></div>
-      <div class="form-group full"><label>Note (optional)</label><input class="input" id="fCaNote" maxlength="80" placeholder="e.g. Hospital bill, motorcycle repair"></div>
+      <div class="form-group full"><label>Date of Loan</label><input class="input" type="date" id="fCaDate" value="${toISODate(new Date())}"></div>
+      <div class="form-group full"><label>Purpose of Loan</label><input class="input" id="fCaNote" maxlength="80" placeholder="e.g. Hospital bill, motorcycle repair"></div>
     </div>
     <p class="form-hint" style="margin-top:8px;">Use "New Loan" to hand out a loan — it adds the Amount to the balance and saves the Weekly Deduction. The weekly amount is deducted right away from this week's payslip (if it isn't yet), and again in every new pay week (or whatever's left, if less) until the balance hits zero. Use "Record Repayment" for a manual/extra payment. The balance stays visible here and on their payslip either way.</p>
     <div style="margin-top:18px;padding-top:16px;border-top:1px dashed var(--border);">
@@ -7910,13 +7921,15 @@ class="nav-label">Collections</span></a>
       const weekly = Math.max(0, +($('#fCaWeekly').value) || 0);
       const note = ($('#fCaNote') ? $('#fCaNote').value.trim() : '').slice(0, 80);
       const e = empById(id); if (!e) return;
+      const loanDate = ($('#fCaDate') && $('#fCaDate').value) || toISODate(new Date());
+      if (sign > 0 && amt > 0 && !note) { showToast('error', 'Type the purpose of the loan'); return; }
       if (amt <= 0 && weekly === (e.loanWeekly || 0)) { showToast('info', 'Enter an amount greater than 0'); return; }
       if (amt > 0) e.caBalance = Math.max(0, Math.round(((e.caBalance || 0) + sign * amt) * 100) / 100);
       e.loanWeekly = e.caBalance > 0 ? weekly : 0;
       const chainRes = syncLoanChain(e), wkLoan = chainRes.open, wkLater = chainRes.later;
       const wkNote = (wkLoan > 0 ? ` — this week's ${peso(wkLoan)} deduction is now on the payslip` : '') + (wkLater > 0 ? `${wkLoan > 0 ? ', and' : ' —'} ${peso(wkLater)} on the week(s) you already started after it` : '');
       const tookNow = payRound(wkLoan + wkLater), balBefore = payRound((e.caBalance || 0) + tookNow);   // the weekly installment this same click put on the payslip is not taken off yet in the history
-      loanLogAdd(e, { type: amt > 0 ? (sign > 0 ? 'new' : 'repay') : 'weekly', amount: amt > 0 ? payRound(amt) : 0, note, balanceAfter: balBefore, weekly: payRound(e.loanWeekly || 0) });
+      loanLogAdd(e, { type: amt > 0 ? (sign > 0 ? 'new' : 'repay') : 'weekly', amount: amt > 0 ? payRound(amt) : 0, note, date: loanDate, balanceAfter: balBefore, weekly: payRound(e.loanWeekly || 0) });
       savePayrollData(); saveRoster();
       closeModal();
       renderPayroll();
@@ -7941,7 +7954,15 @@ class="nav-label">Collections</span></a>
     ${canEditRestday ? `<td class="no-print"><button class="btn btn-ghost btn-sm" style="padding:3px 9px;font-size:11px;white-space:nowrap;" onclick="quickToggleRestday('${empId}',${i},'${periodId}')" title="${d.restday ? 'Unmark' : 'Mark'} ${d.day} as restday">${d.restday ? '<i class="fa-solid fa-rotate-left"></i> Undo Restday' : '<i class="fa-solid fa-bed"></i> Set Restday'}</button></td>` : ''}</tr>`).join('');
       const m2 = n => Number(n || 0).toFixed(2);
       const oth = Number(rec.others) || 0;
-      const loanPaid = payRound((Number(rec.loanPay) || 0) + (Number(rec.caApplied) || 0)), loanBal = loanBalanceFor(rec, e, periodId), loanAfter = loanBalanceAfterFor(rec, e, periodId);
+      const loanPaid = payRound(Number(rec.loanPay) || 0), loanAfter = loanBalanceAfterFor(rec, e, periodId);
+      const note = (date, text, amt) => `<div class="ps-row" style="font-size:11px;opacity:.8;"><span>${esc(fmtDateShort(date))} · ${esc(text || 'No purpose typed')}</span><span class="tabular">${m2(amt)}</span></div>`;
+      const caNotes = (Array.isArray(rec.advances) ? rec.advances : []).map(a => note(a.date, a.note, a.amount)).join('');
+      let loans = [];   // loans in the current cycle: the list restarts once the balance reaches zero
+      (e.loanHistory || []).forEach(h => {
+        if (h.type === 'new') { if ((Number(h.balanceAfter) || 0) - (Number(h.amount) || 0) <= 0.004) loans = []; loans.push(h); }
+        else if (h.type === 'fix' && !(Number(h.to) > 0)) loans = [];
+      });
+      const loanNotes = loans.filter(h => !p || h.date <= p.end).map(h => note(h.date, h.note, h.amount)).join('');
       return `
   <div class="payslip-sheet">
     <div class="ps-box ps-head">
@@ -7966,18 +7987,18 @@ class="nav-label">Collections</span></a>
       <div class="ps-row"><span>Billing rate (overtime)</span><span class="v tabular">${m2(otRateHr)}</span></div>
     </div>
     <div class="ps-box ps-ded">
-      ${rec.cashAdvance ? `<div class="ps-row"><span>Cash Advance</span><span class="v tabular ps-neg">${m2(rec.cashAdvance)}</span></div>` : ''}
+      ${rec.cashAdvance ? `<div class="ps-row"><span>Cash Advance</span><span class="v tabular ps-neg">${m2(rec.cashAdvance)}</span></div>${caNotes}` : ''}
       ${rec.loanPay ? `<div class="ps-row"><span>Loan Deduction</span><span class="v tabular ps-neg">${m2(rec.loanPay)}</span></div>` : ''}
       ${rec.savings ? `<div class="ps-row savings"><span>SAVINGS</span><span class="v tabular">${m2(rec.savings)}</span></div>` : ''}
       <div class="ps-row"><span>Others${rec.othersNote ? ` <span class="ps-note">(${esc(rec.othersNote)})</span>` : ''}</span><span class="v tabular ${oth > 0 ? 'ps-pos' : oth < 0 ? 'ps-neg' : ''}">${oth > 0 ? '+' : oth < 0 ? '−' : ''}${m2(Math.abs(oth))}</span></div>
     </div>
     <div class="ps-box ps-total"><span>Total</span><span>${peso(net)}</span></div>
-    ${(loanPaid > 0 || loanBal > 0) ? `<div class="ps-box ps-loanbal">
-      <div class="ps-row"><span>Loan balance${loanPaid > 0 ? ' <span style="font-weight:400;font-size:11px;">(before this week\'s deduction)</span>' : ' <span style="font-weight:400;font-size:11px;">(outstanding, none deducted this week)</span>'}</span><span class="v tabular" style="color:${loanBal > 0 ? '#c0392b' : '#1e8449'};font-weight:700;">${m2(loanBal)}</span></div>
-      ${loanPaid > 0 ? `<div class="ps-row"><span>Loan deducted this week</span><span class="v tabular" style="color:#c0392b;font-weight:700;">${m2(loanPaid)}</span></div>` : ''}
-      ${loanPaid > 0 && loanAfter <= 0.004 ? `<div class="ps-row"><span style="color:#1e8449;font-weight:700;">Loan fully paid</span></div>` : ''}
+    ${(loanPaid > 0 || loanAfter > 0.004) ? `<div class="ps-box ps-loanbal">
+      ${loanPaid > 0 ? `<div class="ps-row"><span>Loan Deduction</span><span class="v tabular" style="color:#c0392b;font-weight:700;">${m2(loanPaid)}</span></div>` : ''}
+      <div class="ps-row"><span>Loan Balance</span><span class="v tabular" style="color:${loanAfter > 0.004 ? '#c0392b' : '#1e8449'};font-weight:700;">${m2(loanAfter)}</span></div>
+      ${loanNotes}
     </div>` : ''}
-    ${!rec.followUp.cleared ? `<div class="ps-followup"><i class="fa-solid fa-triangle-exclamation"></i> Loan follow-up: ${esc(rec.followUp.note || 'Outstanding loan balance to collect.')}</div>` : ''}
+    ${!rec.followUp.cleared && (loanAfter > 0.004 || rec.cashAdvance > 0) ? `<div class="ps-followup"><i class="fa-solid fa-triangle-exclamation"></i> Loan follow-up: ${esc(rec.followUp.note || 'Outstanding loan balance to collect.')}</div>` : ''}
   </div>`;
     }
     /* ---- Print payslips for the people you pick. Everyone ticked goes on ONE sheet of bond paper:
