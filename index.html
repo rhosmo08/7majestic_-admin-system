@@ -5462,12 +5462,65 @@ class="nav-label">Collections</span></a>
     ];
     TEAMS = TEAMS.map(normalizeTeam);
     function teamById(id) { return TEAMS.find(t => t.id === id); }
-    // PARTNERS ARE PER DAY. t.techIds is only the DEFAULT roster; t.days["YYYY-MM-DD"] holds the partners for ONE date.
-    // Changing partners on a date writes only that date, so other days (and the jobs on them) are never touched.
+    // PARTNERS ARE PER DAY, AND ONLY PER DAY. t.days["YYYY-MM-DD"] holds the partners for ONE date. A date that has no entry
+    // has NO partners for that team: nothing is ever copied or inherited from another day. (t.techIds is just an old leftover;
+    // it is only read when there is no date at all, and it is never applied to a real date.)
     function teamRoster(t, iso) {
       if (!t) return [];
-      if (iso && t.days && Array.isArray(t.days[iso])) return t.days[iso];
+      if (iso) return (t.days && Array.isArray(t.days[iso])) ? t.days[iso] : [];
       return t.techIds || [];
+    }
+    function sameIdSet(a, b) { a = a || []; b = b || []; return a.length === b.length && a.every(x => b.includes(x)); }
+    // Older data kept ONE "default" roster per team that showed up on EVERY date. This locks that roster onto the dates that
+    // really have jobs (so those days look exactly as before) and every other date stops inheriting it. Safe to run any number of times.
+    let _teamsFrozenUnsaved = false;
+    function freezeLegacyTeamDays() {
+      let changed = false;
+      EVENTS.forEach(e => {
+        if (!e.date) return;
+        const holders = [];
+        if (e.teamId) { const t = teamById(e.teamId); if (t) holders.push(t); }
+        else {
+          const et = eventTechs(e);
+          if (et.length) TEAMS.forEach(t => { const d = t.techIds || []; if (d.length && et.every(id => d.includes(id))) holders.push(t); });
+        }
+        holders.forEach(t => {
+          const d = t.techIds || [];
+          if (!d.length) return;
+          if (!t.days || typeof t.days !== 'object' || Array.isArray(t.days)) t.days = {};
+          if (!Array.isArray(t.days[e.date])) { t.days[e.date] = d.slice(); changed = true; }
+        });
+      });
+      if (changed) _teamsFrozenUnsaved = true;
+      return changed;
+    }
+    // When a job lands on a date its team has no partners for yet (moved, rescheduled or newly added), THAT date gets the job's own
+    // technicians. Only that one date is written. If another team on that date already has exactly these technicians, the job
+    // joins that team instead of creating a duplicate. Returns true when something changed.
+    function seedTeamDayFromJob(e) {
+      if (!e || !e.teamId || !e.date || e.type === 'Cancelled' || e.type === 'Pending') return false;
+      const t = teamById(e.teamId); if (!t) return false;
+      if (t.days && Array.isArray(t.days[e.date])) return false;
+      const techs = eventTechs(e).slice(); if (!techs.length) return false;
+      const twin = TEAMS.find(x => x.id !== t.id && sameIdSet(teamRoster(x, e.date), techs));
+      if (twin) { e.teamId = twin.id; return true; }
+      if (!t.days || typeof t.days !== 'object' || Array.isArray(t.days)) t.days = {};
+      t.days[e.date] = techs;
+      saveTeams();
+      return true;
+    }
+    // Takes a team off ONE date only. Its open jobs on that date go to "No team assigned"; no other day is touched.
+    // Finished/cancelled jobs keep their team (and the team keeps that date's partners) so the records still read correctly.
+    function removeTeamFromDay(t, iso) {
+      const mine = EVENTS.filter(e => e.teamId === t.id && e.date === iso);
+      const open = mine.filter(e => e.type !== 'Completed' && e.type !== 'Cancelled');
+      const kept = mine.length - open.length;
+      const stamp = new Date().toISOString(), actor = currentActor();
+      open.forEach(e => { e.teamId = null; e.updatedAt = stamp; e.updatedBy = actor.label; });
+      if (!kept && t.days && Object.prototype.hasOwnProperty.call(t.days, iso)) delete t.days[iso];
+      const gone = !Object.keys(t.days || {}).length && !EVENTS.some(e => e.teamId === t.id);
+      if (gone) TEAMS = TEAMS.filter(x => x.id !== t.id);
+      return { open: open.length, kept, gone };
     }
     function teamNamesOf(t, iso) {
       const names = teamRoster(t, iso).map(id => empById(id)).filter(Boolean).map(e => e.name);
@@ -5492,7 +5545,7 @@ class="nav-label">Collections</span></a>
       while (used.has('Team ' + n)) n++;
       return n;
     }
-    async function saveTeams() { await storageSet('schedule:teams', JSON.stringify(TEAMS), true); }
+    async function saveTeams() { _teamsFrozenUnsaved = false; await storageSet('schedule:teams', JSON.stringify(TEAMS), true); }
         async function loadTeamsFromStorage() {
       const got = await storageGet('schedule:teams', true);
       if (got && got.value) { try { const l = JSON.parse(got.value); if (Array.isArray(l)) { TEAMS = l.map(normalizeTeam); } } catch (e) { console.warn('[7 Majestic] teams unreadable', e); } return; }   // no teams is fine: the old Team 1-4 must not come back
@@ -5774,6 +5827,7 @@ class="nav-label">Collections</span></a>
         if (val['payroll:data'] && typeof val['payroll:data'] === 'object' && !Array.isArray(val['payroll:data']) && !same(val['payroll:data'], PAYROLL_DATA)) { PAYROLL_DATA = val['payroll:data']; changed = true; }
         if (Array.isArray(val['announcements:list']) && !same(val['announcements:list'], ANNOUNCEMENTS)) { ANNOUNCEMENTS = val['announcements:list']; changed = true; }
         Object.keys(rawRemote).forEach(k => { if (SYNC_KEYS[k] && !(k === 'payroll:periods' && Array.isArray(rawRemote[k]) && !rawRemote[k].length)) _sMark(k, rawRemote[k]); });   // this screen now agrees with the database up to here
+        try { if ((val['calendar:events'] || val['schedule:teams']) && freezeLegacyTeamDays()) { changed = true; if (CURRENT_ROLE === 'Administrator') saveTeams(); } } catch (x) { }
         if (changed) {
           if (customersChanged) { try { searchIndex = buildSearchIndex(); } catch (x) { } }
           syncDependentViews();
@@ -6771,6 +6825,7 @@ class="nav-label">Collections</span></a>
           e.teamId = (assignNow && techs.length) ? ($('#fAcceptTeam').value || null) : null;
           delete e.tech;
           e.type = 'Confirmed';
+          seedTeamDayFromJob(e);
           e.decidedAt = new Date().toISOString();
           e.decidedAction = 'Accepted';
           saveEvents();
@@ -7437,6 +7492,7 @@ class="nav-label">Collections</span></a>
       try { purgeStaleNotifications(); } catch (x) { }
       const emptyTeams = TEAMS.filter(t => !(t.techIds || []).length && !Object.keys(t.days || {}).length && !EVENTS.some(e => e.teamId === t.id));
       if (emptyTeams.length) { emptyTeams.forEach(t => TEAMS.splice(TEAMS.indexOf(t), 1)); saveTeams(); try { renderTechSchedule(); } catch (x) { } }
+      if (_teamsFrozenUnsaved) { try { saveTeams(); } catch (x) { } }   // keep the per-day partners the upgrade just locked in
       const orphans = EVENTS.filter(e => e.customerId && !custById(e.customerId) && e.type !== 'Completed');
       if (orphans.length) {
         openModal('Leftover jobs from deleted customers', `<p style="font-size:13px;line-height:1.6;color:var(--text-2);">${orphans.length} job${orphans.length === 1 ? '' : 's'} / booking request${orphans.length === 1 ? '' : 's'} still belong to customers that were deleted earlier (they show as "No customer linked"). They keep counting in your schedule and follow-ups. Completed jobs are never touched.</p>`,
@@ -8769,24 +8825,25 @@ class="nav-label">Collections</span></a>
       updateEvConflictWarning();
       const note = $('#fEvNote'); if (note) note.focus();
     }
-        function openAddTeamModal() {
+        function openAddTeamModal(isoArg) {
       if (!can('teamManage')) { showToast('info', 'You do not have permission to add teams'); return; }
-      openModal('Add team', `
-    <div class="form-group full"><label>Who is on this team?</label>${teamTechMultiSelect('fNewTeamTechs', [])}<p class="form-hint" style="margin-top:6px;">The team is named after the technicians you pick (for example “Justin Bieber, Gerald Anderson”). You can change them any time from Manage Teams.</p></div>
+      const iso = (typeof isoArg === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(isoArg)) ? isoArg : (AGENDA_DAY || AGENDA_LAST.iso || toISODate(TODAY));
+      openModal(esc('Add team — ' + fmtDate(iso)), `
+    <div class="form-group full"><label>Who is on this team on ${esc(fmtDate(iso))}?</label>${teamTechMultiSelect('fNewTeamTechs', [])}<p class="form-hint" style="margin-top:6px;">The team is named after the technicians you pick (for example “Justin Bieber, Gerald Anderson”). It is added to <b>${esc(fmtDate(iso))} only</b> — other days are not affected.</p></div>
   `, [{
         label: 'Add team', primary: true, onClick: () => {
           const techs = selectedTechs('fNewTeamTechs');
           if (!techs.length) { showToast('error', 'Pick at least one technician'); return; }
-          const team = normalizeTeam({ id: 'team_' + Date.now().toString(36), techIds: techs });
+          const team = normalizeTeam({ id: 'team_' + Date.now().toString(36), techIds: [], days: { [iso]: techs.slice() } });
           TEAMS.push(team);
           saveTeams();
-          recordActivity('TEAM_ROSTER_CHANGED', 'team', team.id, `${currentActor().label} added a team: ${team.name}.`);
-          notifyTeamRosterChange(team, []);
+          recordActivity('TEAM_ROSTER_CHANGED', 'team', team.id, `${currentActor().label} added a team on ${fmtDate(iso)}: ${teamNamesOf(team, iso)}.`);
+          notifyTeamRosterChange(team, [], iso);
           closeModal();
           const keep = AGENDA_LAST.iso;
           syncDependentViews();
           AGENDA_LAST = { iso: keep }; refreshAgendaKeepDay('t_' + team.id);
-          showToast('success', 'Team added: ' + team.name);
+          showToast('success', 'Team added for ' + fmtDate(iso) + ': ' + teamNamesOf(team, iso));
         }
       }]);
     }
@@ -9035,6 +9092,7 @@ class="nav-label">Collections</span></a>
           if (before.date === newDate && before.time === newTime) { showToast('info', 'That\'s the same date and time it already had'); return; }
           e.date = newDate;
           e.time = newTime; e.slot = slotFromTime(newTime);
+          seedTeamDayFromJob(e);
           const reason = $('#fReschedReason').value.trim();
           if (reason) e.remarks = (e.remarks ? e.remarks + ' — ' : '') + 'Rescheduled: ' + reason;
           const actor = currentActor();
@@ -9064,8 +9122,8 @@ class="nav-label">Collections</span></a>
       window.__moveTeamDate = e.date || '';
       const cust = custById(e.customerId);
       const currentTeam = e.teamId ? teamById(e.teamId) : null;
-      const otherTeams = TEAMS.filter(t => t.id !== (e.teamId || ''));
-      if (!otherTeams.length) { showToast('info', 'No other teams to move this job to — add one from Manage Teams first.'); return; }
+      const otherTeams = TEAMS.filter(t => t.id !== (e.teamId || '') && (!e.date || teamRoster(t, e.date).length));
+      if (!otherTeams.length) { showToast('info', 'No other team is working on that date — add one for that date first (Calendar → Add team).'); return; }
       openModal('Move to a Different Team', `
     <p style="font-size:13px;color:var(--text-2);margin-bottom:14px;line-height:1.6;">Currently with <b>${currentTeam ? esc(teamNamesOf(currentTeam, e.date)) : 'no team'}</b>${cust ? ' for ' + esc(cust.name) : ''}. Use this when the assigned technician isn't available — the new team's technicians take over this job.</p>
     <div class="form-group full"><label>Move To</label><select class="select" id="fMoveTeam" onchange="updateMoveTeamPreview()">${otherTeams.map(t => `<option value="${t.id}">${esc(teamNamesOf(t, e.date))}</option>`).join('')}</select></div>
@@ -9514,7 +9572,9 @@ class="nav-label">Collections</span></a>
       if (!teamId) return;
       const t = teamById(teamId); if (!t) return;
       const dEl = $('#' + (teamSelectId === 'fAcceptTeam' ? 'fAcceptDate' : 'fEvDate'));
-      const memberIds = teamRoster(t, dEl ? dEl.value : '');
+      const dateVal = dEl ? dEl.value : '';
+      if (dateVal && !(t.days && Array.isArray(t.days[dateVal]))) return;   // this team has no partners on that date yet: leave the ticked technicians as they are
+      const memberIds = teamRoster(t, dateVal);
       $all('#' + techMultiId + ' input[type=checkbox]').forEach(cb => { cb.checked = memberIds.includes(cb.value); });
       if (afterCb) afterCb();
     }
@@ -9526,34 +9586,45 @@ class="nav-label">Collections</span></a>
     <label class="tech-chip-label"><input type="checkbox" value="${e.id}" ${selectedIds.includes(e.id) ? 'checked' : ''} ${onChange ? `onchange="${onChange}"` : ''}><i class="fa-solid fa-check"></i>${esc(e.name)}</label>`).join('');
       return `<div class="tech-multiselect" id="${id}">${opts}</div>`;
     }
-        function renderTeamsManageBody() {
-      const rows = TEAMS.map(t => `
+    // Manage Teams works on ONE date at a time (the date shown on Team Schedule). Nothing in it can reach another day.
+    function manageTeamsDate() { return window.__manageTeamsDate || toISODate(TODAY); }
+    function teamsOnDate(iso) {
+      return TEAMS.filter(t => (t.days && Array.isArray(t.days[iso])) || EVENTS.some(e => e.teamId === t.id && e.date === iso));
+    }
+    function renderTeamsManageBody() {
+      const iso = manageTeamsDate(), nice = esc(fmtDate(iso));
+      const rows = teamsOnDate(iso).map(t => `
     <div style="margin-bottom:16px;padding-bottom:16px;border-bottom:1px solid var(--border);">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
-        <div style="min-width:0;">${teamChipsHTML(t)}</div>
-        <button class="btn btn-ghost btn-sm" style="color:var(--red-light);" onclick="removeTeam('${t.id}','manage')" title="Delete team"><i class="fa-solid fa-trash"></i> Delete team</button>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div style="min-width:0;">${teamChipsHTML(t, iso)}</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn btn-ghost btn-sm" onclick="openTeamAssignModal('${t.id}','${iso}')"><i class="fa-solid fa-pen"></i> Reassign</button>
+          <button class="btn btn-ghost btn-sm" style="color:var(--red-light);" onclick="removeTeam('${t.id}','manage')" title="Remove this team from ${nice} only"><i class="fa-solid fa-trash"></i> Remove from this day</button>
+        </div>
       </div>
-      <div class="form-group" style="margin:0;"><label>Who is on this team?</label>${teamTechMultiSelect('teamTechs_' + t.id, t.techIds || [], `updateTeamTechs('${t.id}','teamTechs_${t.id}')`)}<p class="form-hint" style="margin-top:6px;">Click as many technicians as are on this team. The team is named after them, so there is no Team 1 / Team 2 — change this any time.</p></div>
     </div>`).join('');
       return `
-    <p style="font-size:13px;color:var(--text-2);margin-bottom:14px;line-height:1.6;">These are each team's DEFAULT partners. To change partners for ONE day only, use Reassign on that day (Team Schedule or Calendar) — other days are not affected. Days that already have jobs keep their current partners when you change a default.</p>
-    <div id="teamsManageRows">${rows || '<p class="cell-muted">No teams yet — add one below.</p>'}</div>
-    <button class="btn btn-outline btn-sm" style="margin-top:6px;" onclick="addTeam()"><i class="fa-solid fa-plus"></i> Add Team</button>
+    <p style="font-size:13px;color:var(--text-2);margin-bottom:14px;line-height:1.6;">You are managing the teams for <b>${nice}</b> only. Adding, changing or removing a team here never touches any other day — every day has its own partners. To work on another day, change the date on Team Schedule first.</p>
+    <div id="teamsManageRows">${rows || '<p class="cell-muted">No teams on this day yet — add one below.</p>'}</div>
+    <button class="btn btn-outline btn-sm" style="margin-top:6px;" onclick="openAddTeamModal('${iso}')"><i class="fa-solid fa-plus"></i> Add team for this day</button>
   `;
     }
-    function openManageTeamsModal() {
-      openModal('Manage Teams', renderTeamsManageBody(), []);
+    function openManageTeamsModal(iso) {
+      const sd = $('#scheduleDate');
+      window.__manageTeamsDate = (typeof iso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(iso)) ? iso : ((sd && sd.value) || toISODate(TODAY));
+      openModal(esc('Manage Teams — ' + fmtDate(manageTeamsDate())), renderTeamsManageBody(), []);
     }
     function refreshTeamsManageModal() {
       const body = document.querySelector('#modalBox .modal-body');
       if (body && $('#teamsManageRows')) body.innerHTML = renderTeamsManageBody();
     }
         function addTeam() {
-      TEAMS.push(normalizeTeam({ id: 'team_' + Date.now().toString(36), techIds: [] }));
+      const iso = manageTeamsDate();
+      TEAMS.push(normalizeTeam({ id: 'team_' + Date.now().toString(36), techIds: [], days: { [iso]: [] } }));
       saveTeams();
       refreshTeamsManageModal();
       renderTechSchedule();
-      showToast('success', 'Team added — now pick its technicians');
+      showToast('success', 'Team added for ' + fmtDate(iso) + ' — now pick its technicians');
     }
     // Diffs a team's roster and notifies anyone newly added/removed. This is
     // membership only and never touches EVENTS itself. Changing the DEFAULT
@@ -9581,32 +9652,32 @@ class="nav-label">Collections</span></a>
         notifyTechs([id], { type: 'TEAM_CHANGED', title: 'You were removed from a team', message: `You are no longer on the team${onDay} with ${nm || 'the others'}.${tail}`, entityType: 'team', entityId: t.id, actionPage: 'schedule' });
       });
     }
-    // Deletes a team from EVERY day (not just the one on screen). `from` is 'manage' when it is called from the
-    // Manage Teams window (which is then re-opened), or the date being viewed (used only to name the team the way
-    // the person sees it). Jobs are never deleted: they keep their technicians and appear under "Not yet assigned
-    // to a team" so they can be given a new team; finished/cancelled jobs keep their records.
+    // Removes a team from ONE date only (the date on screen). Every other day keeps its own teams and partners exactly as they were.
+    // `from` is that date (Calendar day panel / Team Schedule) or 'manage' (the Manage Teams window, which is re-opened afterwards).
+    // Jobs are never deleted: the open ones keep their technicians and move to "No team assigned" so they can be given a new team.
     function removeTeam(id, from) {
       const t = teamById(id); if (!t) return;
-      const iso = /^\d{4}-\d{2}-\d{2}$/.test(String(from || '')) ? from : null;
+      const iso = /^\d{4}-\d{2}-\d{2}$/.test(String(from || '')) ? from : manageTeamsDate();
       const label = teamRoster(t, iso).length ? teamNamesOf(t, iso) : 'this team (no technicians assigned)';
-      const mine = EVENTS.filter(e => e.teamId === id);
+      const mine = EVENTS.filter(e => e.teamId === id && e.date === iso);
       const open = mine.filter(e => e.type !== 'Completed' && e.type !== 'Cancelled').length, done = mine.length - open;
       const plural = n => `${n} job${n === 1 ? '' : 's'}`;
-      const msg = `Delete ${label}? The team is removed from every day, not just this one.`
-        + (!mine.length ? ' It has no jobs, so nothing else changes.' : '')
-        + (open ? ` ${plural(open)} still scheduled on this team will NOT be deleted — they move to "Not yet assigned to a team" so you can give them a new team.` : '')
-        + (done ? ` ${plural(done)} already finished or cancelled keep their records.` : '');
+      const msg = `Remove ${label} from ${fmtDate(iso)}? This only removes the team from this one date — every other day is left exactly as it is.`
+        + (!mine.length ? ' It has no jobs on this date, so nothing else changes.' : '')
+        + (open ? ` ${plural(open)} still scheduled on this team on this date will NOT be deleted — they move to "No team assigned" so you can give them a new team.` : '')
+        + (done ? ` ${plural(done)} already finished or cancelled keep their records, so the team stays on this date only to show them.` : '');
       confirmAction(msg, () => {
-        TEAMS = TEAMS.filter(x => x.id !== id);
+        const r = removeTeamFromDay(t, iso);
         saveTeams();
-        recordActivity('TEAM_ROSTER_CHANGED', 'team', id, `${currentActor().label} deleted the team ${label}.${open ? ' ' + plural(open) + ' moved to "Not yet assigned to a team".' : ''}`);
+        if (r.open) saveEvents();
+        recordActivity('TEAM_ROSTER_CHANGED', 'team', id, `${currentActor().label} removed the team ${label} from ${fmtDate(iso)}.${r.open ? ' ' + plural(r.open) + ' moved to "No team assigned".' : ''}`);
         const keep = AGENDA_LAST.iso;
         renderTechSchedule();
-        if (from === 'manage') openManageTeamsModal();
+        if (from === 'manage') openManageTeamsModal(iso);
         syncDependentViews();
         AGENDA_LAST = { iso: keep }; refreshAgendaKeepDay();
-        showToast('info', 'Team deleted' + (open ? ' — ' + plural(open) + ' now need a team' : ''));
-      }, 'Delete Team');
+        showToast('info', 'Team removed from ' + fmtDate(iso) + ' only' + (r.open ? ' — ' + plural(r.open) + ' now need a team' : ''));
+      }, 'Remove Team');
     }
     function renameTeam(id, name) {
       const t = teamById(id); if (!t) return;
@@ -9617,22 +9688,7 @@ class="nav-label">Collections</span></a>
       renderTechSchedule();
       syncDependentViews();
     }
-    // Before the DEFAULT roster changes, lock in the current partners on every date that already has jobs for this team,
-    // so changing the default can never rewrite (or orphan) a day that is already scheduled.
-    function freezeTeamDays(t) {
-      if (!t.days) t.days = {};
-      EVENTS.forEach(e => { if (e.teamId === t.id && e.date && !Array.isArray(t.days[e.date])) t.days[e.date] = (t.techIds || []).slice(); });
-    }
-    function updateTeamTechs(id, multiId) {
-      const t = teamById(id); if (!t) return;
-      const before = (t.techIds || []).slice();
-      freezeTeamDays(t);
-      t.techIds = selectedTechs(multiId);
-      saveTeams();
-      notifyTeamRosterChange(t, before);
-      renderTechSchedule();
-      syncDependentViews();
-    }
+    // (There is no team-wide "default partners" to edit any more: partners are only ever changed for ONE date, with Reassign.)
     // Keeps the JOBS of a team in step with its partners for ONE date.
     // A job keeps its own copy of who is on it (e.techs) and technicians only see jobs that name them, so when
     // the partners change for a day the jobs on that day must follow — otherwise a new partner cannot see them
@@ -9724,6 +9780,7 @@ class="nav-label">Collections</span></a>
           const note = $('#fEvNote').value.trim();
           const actor = currentActor();
           const newEv = { id: 'ev_' + Date.now().toString(36), date: $('#fEvDate').value, time: $('#fEvTime').value || '', slot: slotFromTime($('#fEvTime').value || ''), type: $('#fEvType').value, techs, teamId: $('#fEvTeam').value || null, customerId: $('#fEvCust').value || null, note, createdAt: new Date().toISOString(), createdBy: actor.label };
+          seedTeamDayFromJob(newEv);
           EVENTS.push(newEv);
           saveEvents(); closeModal();
           const cust = custById(newEv.customerId);
@@ -9783,6 +9840,7 @@ class="nav-label">Collections</span></a>
           e.date = $('#fEvDate').value;
           e.time = $('#fEvTime').value || ''; e.slot = slotFromTime(e.time);
           e.type = $('#fEvType').value;
+          seedTeamDayFromJob(e);
           const actor = currentActor();
           e.updatedAt = new Date().toISOString();
           e.updatedBy = actor.label;
@@ -10442,6 +10500,7 @@ class="nav-label">Collections</span></a>
       renderNotifications();
       searchIndex = buildSearchIndex();
       Object.keys(SYNC_KEYS).forEach(k => { try { _sMark(k, _sMemData(k)); } catch (x) { } });   // from here on a save is combined with newer copies instead of replacing them
+      try { freezeLegacyTeamDays(); } catch (x) { console.warn('[7 Majestic] team days', x); }   // old "default partners" stop spilling onto other days
     }
     function employeeForLogin(u) {
       const uname = String(u.username || '').toLowerCase();
